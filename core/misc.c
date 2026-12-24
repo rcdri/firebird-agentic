@@ -130,21 +130,21 @@ uint32_t gpio_read(uint32_t addr) {
     return bad_read_word(addr);
 }
 void gpio_write(uint32_t addr, uint32_t value) {
-    int port = addr >> 6 & 3;
-    uint32_t change;
+    int port = addr >> 6 & 7;
+    uint64_t change;
     switch (addr & 0x3F) {
         /* Interrupt handling not implemented */
         case 0x04: return;
         case 0x08: return;
         case 0x0C: return;
         case 0x10:
-            change = (gpio.direction.b[port] ^ value) << (8*port);
+            change = (uint64_t)(gpio.direction.b[port] ^ value) << (8*port);
             gpio.direction.b[port] = value;
             if (change & 0xA)
                 touchpad_gpio_change();
             return;
         case 0x14:
-            change = (gpio.output.b[port] ^ value) << (8*port);
+            change = (uint64_t)(gpio.output.b[port] ^ value) << (8*port);
             gpio.output.b[port] = value;
             if (change & 0xA)
                 touchpad_gpio_change();
