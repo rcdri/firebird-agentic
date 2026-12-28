@@ -17,6 +17,7 @@
 #include "usb.h"
 #include "casplus.h"
 #include "mem.h"
+#include "bench.h"
 #include "debug.h"
 #include "translate.h"
 #include "usb_cx2.h"
@@ -62,6 +63,8 @@ uint32_t phys_mem_addr(void *ptr) {
 
 SYSVABI void read_action(void *ptr) {
     uint32_t addr = phys_mem_addr(ptr);
+    if (bench_mem_access(addr, false))
+        return;
     if (!gdb_connected)
         emuprintf("Hit read breakpoint at %08x. Entering debugger.\n", addr);
     debugger(DBG_READ_BREAKPOINT, addr);
@@ -70,7 +73,9 @@ SYSVABI void read_action(void *ptr) {
 SYSVABI void write_action(void *ptr) {
     uint32_t addr = phys_mem_addr(ptr);
     uint32_t *flags = &RAM_FLAGS((size_t)ptr & ~3);
-    if (*flags & RF_WRITE_BREAKPOINT) {
+    if (*flags & (RF_CODE_EXECUTED | RF_CODE_TRANSLATED | RF_CODE_NO_TRANSLATE))
+        bench_code_written(addr);
+    if ((*flags & RF_WRITE_BREAKPOINT) && !bench_mem_access(addr, true)) {
         if (!gdb_connected)
             emuprintf("Hit write breakpoint at %08x. Entering debugger.\n", addr);
         debugger(DBG_WRITE_BREAKPOINT, addr);
@@ -110,24 +115,24 @@ void memory_write_byte(uint32_t addr, uint8_t value) {
     if (!ptr) { bad_write_byte(addr, value); return; }
     uint32_t flags = RAM_FLAGS((size_t)ptr & ~3);
     if (flags & RF_READ_ONLY) { bad_write_byte(addr, value); return; }
+    *ptr = value;                                               /* first, as the translated code does it */
     if (flags & DO_WRITE_ACTION) write_action(ptr);
-    *ptr = value;
 }
 void memory_write_half(uint32_t addr, uint16_t value) {
     uint16_t *ptr = phys_mem_ptr(addr, 2);
     if (!ptr) { bad_write_half(addr, value); return; }
     uint32_t flags = RAM_FLAGS((size_t)ptr & ~3);
     if (flags & RF_READ_ONLY) { bad_write_half(addr, value); return; }
+    *ptr = value;                                               /* first, as the translated code does it */
     if (flags & DO_WRITE_ACTION) write_action(ptr);
-    *ptr = value;
 }
 void memory_write_word(uint32_t addr, uint32_t value) {
     uint32_t *ptr = phys_mem_ptr(addr, 4);
     if (!ptr) { bad_write_word(addr, value); return; }
     uint32_t flags = RAM_FLAGS(ptr);
     if (flags & RF_READ_ONLY) { bad_write_word(addr, value); return; }
+    *ptr = value;                                               /* first, as the translated code does it */
     if (flags & DO_WRITE_ACTION) write_action(ptr);
-    *ptr = value;
 }
 
 /* The APB (Advanced Peripheral Bus) hosts peripherals that do not require
@@ -168,21 +173,30 @@ void apb_write_word(uint32_t addr, uint32_t value) {
 }
 
 uint32_t FASTCALL mmio_read_byte(uint32_t addr) {
-    return read_byte_map[addr >> 26](addr);
+    uint32_t v = read_byte_map[addr >> 26](addr);
+    if (bench_io_mask && (addr & bench_io_mask) == bench_io_base) bench_io(false, addr, v);
+    return v;
 }
 uint32_t FASTCALL mmio_read_half(uint32_t addr) {
-    return read_half_map[addr >> 26](addr);
+    uint32_t v = read_half_map[addr >> 26](addr);
+    if (bench_io_mask && (addr & bench_io_mask) == bench_io_base) bench_io(false, addr, v);
+    return v;
 }
 uint32_t FASTCALL mmio_read_word(uint32_t addr) {
-    return read_word_map[addr >> 26](addr);
+    uint32_t v = read_word_map[addr >> 26](addr);
+    if (bench_io_mask && (addr & bench_io_mask) == bench_io_base) bench_io(false, addr, v);
+    return v;
 }
 void FASTCALL mmio_write_byte(uint32_t addr, uint32_t value) {
+    if (bench_io_mask && (addr & bench_io_mask) == bench_io_base) bench_io(true, addr, value);
     write_byte_map[addr >> 26](addr, value);
 }
 void FASTCALL mmio_write_half(uint32_t addr, uint32_t value) {
+    if (bench_io_mask && (addr & bench_io_mask) == bench_io_base) bench_io(true, addr, value);
     write_half_map[addr >> 26](addr, value);
 }
 void FASTCALL mmio_write_word(uint32_t addr, uint32_t value) {
+    if (bench_io_mask && (addr & bench_io_mask) == bench_io_base) bench_io(true, addr, value);
     write_word_map[addr >> 26](addr, value);
 }
 

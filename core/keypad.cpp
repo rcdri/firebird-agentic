@@ -6,9 +6,13 @@
 #include "emu.h"
 #include "misc.h"
 #include "keypad.h"
+#include "cpu.h"
 #include "schedule.h"
 #include "interrupt.h"
 #include "mem.h"
+#include "bench.h"
+#include <deque>
+#include "cpucost.h"
 
 /* 900E0000: Keypad controller */
 keypad_state keypad;
@@ -36,13 +40,16 @@ void keypad_on_pressed() {
 
     if(cpu_events & EVENT_SLEEP) {
         assert(emulate_cx2);
-        cpu_reset();
+        bench_wake(WAKE_ON);
     }
 }
 
 uint32_t keypad_read(uint32_t addr) {
     std::lock_guard<std::recursive_mutex> lg(keypad_mut);
-    cycle_count_delta += 1000; // avoid slowdown with polling loops
+    if (!cc_on) {
+        cycle_count_delta += 1000; // avoid slowdown with polling loops
+        cc_polls += 1000;
+    }
     switch (addr & 0x7F) {
         case 0x00: return keypad.kpc.control;
         case 0x04: return keypad.kpc.size;
@@ -51,7 +58,7 @@ uint32_t keypad_read(uint32_t addr) {
         case 0x10: case 0x14: case 0x18: case 0x1C:
         case 0x20: case 0x24: case 0x28: case 0x2C:
             return *(uint32_t *)((uint8_t *)keypad.kpc.data + ((addr - 0x10) & 31));
-        case 0x30: return 0; // GPIO direction?
+        case 0x30: return keypad.kpc.gpio_int_active & 0x800 ? 0 : 0x800; // the pins; 11 is the touchpad's signal, low while it has news
         case 0x34: return 0; // GPIO output?
         case 0x38: return 0; // GPIO input?
         case 0x3C: return 0;
@@ -135,7 +142,15 @@ void keypad_reset() {
     sched.items[SCHED_KEYPAD].proc = keypad_scan_event;
 }
 
+/* 900000D4 bit 0 high (TI-OS's pin 23): the touchpad has no power, as in the calculator's sleep. After that it is not configured: TI-OS's
+ * log says so on the real one ("IsConfigured 0"), and then configures it. */
+static bool pad_forgot;
+static bool pad_powered(void) { return (gpio.direction.b[3] & 1) || !(gpio.output.b[3] & 1); }
+void touchpad_power_changed(void) { if (!pad_powered()) pad_forgot = true; }
+
+unsigned tp_dbg_cap_cmds[16], tp_dbg_cx_reads, tp_dbg_cx_writes, tp_dbg_reg_reads[16];
 static void touchpad_captivate_write(uint8_t value) {
+    if (keypad.tpad_captivate.current_cmd == 0) tp_dbg_cap_cmds[value & 15]++;
     switch(keypad.tpad_captivate.current_cmd) {
     default:
         gui_debug_printf("Unknown captivate write at cmd %x\n", keypad.tpad_captivate.current_cmd);
@@ -152,6 +167,7 @@ static void touchpad_captivate_write(uint8_t value) {
 }
 
 static uint8_t touchpad_captivate_read() {
+    if (!pad_powered()) { keypad.tpad_captivate.current_cmd = 0; return 0; }
     switch(keypad.tpad_captivate.current_cmd) {
     case 0x01: // "WHY_BOTHER_ME"
     {
@@ -171,9 +187,11 @@ static uint8_t touchpad_captivate_read() {
     }
     case 0x06: // status
     {
-        uint8_t response[] = {0, 1, 0, 0, 0, 0}; // is configured
-        if(keypad.tpad_captivate.byte_offset == sizeof(response) - 1)
+        uint8_t response[] = {0, !pad_forgot, 0, 0, 0, 0}; // is configured
+        if(keypad.tpad_captivate.byte_offset == sizeof(response) - 1) {
             keypad.tpad_captivate.current_cmd = 0;
+            pad_forgot = false;
+        }
         return response[keypad.tpad_captivate.byte_offset++];
     }
     case 0x07: // size, maybe?
@@ -208,6 +226,7 @@ static void touchpad_write(uint8_t addr, uint8_t value) {
         keypad.touchpad_page = value;
 }
 static uint8_t touchpad_read(uint8_t addr) {
+    tp_dbg_reg_reads[addr & 15]++;
     if (addr == 0xFF)
         return keypad.touchpad_page;
 
@@ -355,8 +374,35 @@ void touchpad_cx_reset(void) {
     std::lock_guard<std::recursive_mutex> lg(keypad_mut);
     keypad.touchpad_cx = {};
 }
+bool fb_i2clog = false;
+static uint32_t touchpad_cx_read_(uint32_t addr);
 uint32_t touchpad_cx_read(uint32_t addr) {
+    uint32_t v = touchpad_cx_read_(addr);
+    if (fb_i2clog) printf("[i2c r %04x = %x pc %08x lr %08x]\n", addr & 0xFFFF, v, arm.reg[15], arm.reg[14]);
+    return v;
+}
+/* fbctl "i2cns": each byte on the I2C bus takes its time (address bytes too), so
+ * reading the touchpad takes as long as on the calculator */
+static uint64_t i2c_free_ns;
+static bool i2c_reading;
+static std::deque<uint64_t> i2c_rx;
+static uint64_t i2c_queue(bool read) {
+    uint64_t now = bench_now_ns();
+    unsigned bytes = 1;
+    if (now > i2c_free_ns) { bytes++; i2c_reading = false; i2c_free_ns = now; }    /* START and the address */
+    if (read != i2c_reading) { bytes++; i2c_reading = read; }                      /* repeated START, address again */
+    return i2c_free_ns += (uint64_t)bytes * bench_i2c_byte_ns;
+}
+static uint32_t touchpad_cx_read_(uint32_t addr) {
     std::lock_guard<std::recursive_mutex> lg(keypad_mut);
+    tp_dbg_cx_reads++;
+    if (bench_i2c_byte_ns) {
+        if ((addr & 0xFFFF) == 0x0010 && !i2c_rx.empty()) i2c_rx.pop_front();
+        if ((addr & 0xFFFF) == 0x0070) {
+            uint64_t now = bench_now_ns();
+            return (!i2c_rx.empty() && i2c_rx.front() <= now ? 8 : 0) | (now >= i2c_free_ns ? 4 : 0);
+        }
+    }
     switch (addr & 0xFFFF) {
         case 0x0010:
             if (!keypad.touchpad_cx.reading)
@@ -377,6 +423,14 @@ uint32_t touchpad_cx_read(uint32_t addr) {
 }
 void touchpad_cx_write(uint32_t addr, uint32_t value) {
     std::lock_guard<std::recursive_mutex> lg(keypad_mut);
+    tp_dbg_cx_writes++;
+    if (fb_i2clog) printf("[i2c w %04x = %x pc %08x lr %08x]\n", addr & 0xFFFF, value, arm.reg[15], arm.reg[14]);
+    if (bench_i2c_byte_ns) {
+        if ((addr & 0xFFFF) == 0x0010) {
+            uint64_t done = i2c_queue(value & 0x100);
+            if (value & 0x100) i2c_rx.push_back(done);
+        } else if ((addr & 0xFFFF) == 0x0038) i2c_rx.clear();
+    }
     switch (addr & 0xFFFF) {
         case 0x0010:
             if(emulate_cx2 && (features & 1)) {

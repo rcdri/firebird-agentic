@@ -1,9 +1,19 @@
+#include "bench.h"
 #include "asmcode.h"
 #include "cpu.h"
 #include "debug.h"
 #include "emu.h"
 #include "mem.h"
 #include "mmu.h"
+#include "cpucost.h"
+
+/* the data cache of cpucost.c sees these accesses, too */
+#define read_byte(a)     (cc_touch(a, 0), read_byte(a))
+#define read_half(a)     (cc_touch(a, 0), read_half(a))
+#define read_word(a)     (cc_touch(a, 0), read_word(a))
+#define write_byte(a, v) (cc_touch(a, 1), write_byte(a, v))
+#define write_half(a, v) (cc_touch(a, 1), write_half(a, v))
+#define write_word(a, v) (cc_touch(a, 1), write_word(a, v))
 
 static uint32_t shift(int type, uint32_t res, uint32_t count, int setcc) {
     //TODO: Verify!
@@ -83,6 +93,9 @@ void cpu_thumb_loop() {
         uint16_t *insnp = (uint16_t*) read_instruction(arm.reg[15] & ~1);
         uint16_t insn = *insnp;
         uintptr_t flags = RAM_FLAGS((uintptr_t)insnp & ~3);
+        if (bench_code_changed)
+            bench_code_runs(phys_mem_addr(insnp));
+        RAM_FLAGS((uintptr_t)insnp & ~3) |= RF_CODE_EXECUTED;       /* so that a change to it is noticed */
 
         if (cpu_events != 0) {
             if (cpu_events & ~EVENT_DEBUG_STEP)
@@ -100,8 +113,11 @@ void cpu_thumb_loop() {
                 continue; // Debugger changed PC
         }
 
+        if (cc_on)
+            cc_run(arm.reg[15] & ~1, 2, (insn >> 12) == 0xC || (insn & 0xF600) == 0xB400 ? 1 + __builtin_popcount(insn & 0x1FF) : 1);
+        else
+            cycle_count_delta++;
         arm.reg[15] += 2;
-        cycle_count_delta++;
 
 #define CASE_x2(base) case base: case base+1
 #define CASE_x4(base) CASE_x2(base): CASE_x2(base+2)

@@ -198,7 +198,11 @@ SOURCES += $$ASMCODE_IMPL \
     fbaboutdialog.cpp \
     dockwidget.cpp \
     consolelineedit.cpp \
-    core/cx2.cpp
+    core/cx2.cpp \
+    core/bench.cpp \
+    core/bench_devices.cpp \
+    core/cpucost.c \
+    core/usbmsc_host.cpp
 
 FORMS += \
     mainwindow.ui
@@ -206,6 +210,10 @@ FORMS += \
 HEADERS += \
     apptranslation.h \
     core/fieldparser.h \
+    core/bench.h \
+    core/bench_devices.h \
+    core/cpucost.h \
+    core/usbmsc_host.h \
     core/usb_cx2.h \
     core/usblink_cx2.h \
     emuthread.h \

@@ -57,13 +57,14 @@ FILE *fopen_utf8(const char *filename, const char *mode)
 }
 #endif
 
+/* bench: private, not shared, so that fbctl can fork itself: a complete copy to go back to ("park") */
 void *os_reserve(size_t size)
 {
 #if !defined(AC_FLAGS)
     // Has to have bit 31 zero
-    void *ptr = mmap((void*)0x70000000, size, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANON|MAP_32BIT, -1, 0);
+    void *ptr = mmap((void*)0x70000000, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON|MAP_32BIT, -1, 0);
 #else
-    void *ptr = mmap((void*)0, size, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANON, -1, 0);
+    void *ptr = mmap((void*)0, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
 #endif
 
     if(ptr == MAP_FAILED)
@@ -82,13 +83,13 @@ void os_free(void *ptr, size_t size)
 void *os_alloc_executable(size_t size)
 {
 #if defined(IS_IOS_BUILD)
-    void *ptr = mmap((void*)0x0, size, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANON, -1, 0);
+    void *ptr = mmap((void*)0x0, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
 #elif defined(__APPLE__)
     // Hardened macOS apps need MAP_JIT and the allow-jit entitlement on both
     // Intel and Apple Silicon. The latter also needs os_jit_write_protect().
     void *ptr = mmap((void*)0x0, size, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANON|MAP_JIT, -1, 0);
 #else
-    void *ptr = mmap((void*)0x0, size, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_SHARED|MAP_ANON, -1, 0);
+    void *ptr = mmap((void*)0x0, size, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANON, -1, 0);
 #endif
 
     if(ptr == MAP_FAILED)

@@ -31,6 +31,8 @@ uint32_t FASTCALL read_word(uint32_t addr)
 
     entry += addr;
 
+    if(RAM_FLAGS(entry & ~3) & DO_READ_ACTION)
+        read_action((void*) entry);
     return *(uint32_t*)entry;
 }
 
@@ -56,6 +58,8 @@ uint32_t FASTCALL read_byte(uint32_t addr)
 
     entry += addr;
 
+    if(RAM_FLAGS(entry & ~3) & DO_READ_ACTION)
+        read_action((void*) entry);
     return *(uint8_t*)entry;
 }
 
@@ -82,6 +86,8 @@ uint32_t FASTCALL read_half(uint32_t addr)
 
     entry += addr;
 
+    if(RAM_FLAGS(entry & ~3) & DO_READ_ACTION)
+        read_action((void*) entry);
     return *(uint16_t*)entry;
 }
 

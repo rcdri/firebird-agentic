@@ -5,6 +5,8 @@
 #include "cpu.h"
 #include "asmcode.h"
 #include "translate.h"
+#include "bench.h"
+#include "cpucost.h"
 #include "debug.h"
 #include "os/os.h"
 
@@ -22,6 +24,7 @@ uint8_t *insn_buffer = NULL;
 uint8_t *insn_bufptr = NULL;
 static uint8_t *jtbl_buffer[500000];
 static uint8_t **jtbl_bufptr = jtbl_buffer;
+static uint16_t cycles_buffer[500000];          /* parallel to it: processor cycles from here to the end (cpucost.c) */
 static uint8_t *out;
 static uint8_t **outj;
 
@@ -319,6 +322,31 @@ static inline void emit_setcc_flag(int setcc, void *flagptr) {
     emit_modrm_base_offset(0, EBX, (uint8_t *)flagptr - (uint8_t *)&arm);
 }
 
+/* a half (0: lower, 1: upper) of an ARM register, sign-extended to 32 bits, or with wide to 64 */
+static void emit_movsx_half(int x86reg, int armreg, int upper, bool wide) {
+    if (armreg < 0 || armreg > 14) error("translation f***up");
+    if (wide) emit_byte(0x48);
+    emit_byte(0x0F);
+    emit_byte(0xBF);
+    emit_modrm_base_offset(x86reg, EBX, (uint8_t *)&arm.reg[armreg] - (uint8_t *)&arm + 2 * upper);
+}
+static void emit_imul_x86reg_x86reg(int dest, int src, bool wide) {
+    if (wide) emit_byte(0x48);
+    emit_byte(0x0F);
+    emit_byte(0xAF);
+    emit_modrm_x86reg(dest, src);
+}
+/* after an addition: the Q flag if it overflowed */
+static void emit_set_q_if_overflow(void) {
+    emit_byte(0x71);                                                    // jno over the next
+    emit_byte(0);
+    uint8_t *from = out;
+    emit_byte(0x81);                                                    // or dword [rbx + cpsr_low28], Q
+    emit_modrm_base_offset(OR, EBX, (uint8_t *)&arm.cpsr_low28 - (uint8_t *)&arm);
+    emit_dword(1 << 27);
+    from[-1] = out - from;
+}
+
 bool translate_init()
 {
     if(!insn_buffer)
@@ -346,6 +374,10 @@ void translate_deinit()
 }
 
 void translate(uint32_t start_pc, uint32_t *start_insnp) {
+    /* full: start again. (One translation stays within 1 KB of code.) */
+    if (next_index >= MAX_TRANSLATIONS || insn_bufptr >= &insn_buffer[INSN_BUFFER_SIZE - GOT_SIZE - 200000] ||
+        jtbl_bufptr >= &jtbl_buffer[sizeof jtbl_buffer / sizeof *jtbl_buffer - 600])
+        flush_translations();
     out = insn_bufptr;
     outj = jtbl_bufptr;
     uint32_t pc = start_pc;
@@ -372,6 +404,8 @@ void translate(uint32_t start_pc, uint32_t *start_insnp) {
             //printf("stopping translation - at breakpoint %x (%x)\n", pc);
             goto branch_conditional;
         }
+        if (bench_code_changed)
+            bench_code_runs(phys_mem_addr(insnp));
         uint32_t insn = *insnp;
 
         /* Condition code */
@@ -498,10 +532,11 @@ no_condition:
                     int offset_reg = insn & 0x0F;
                     if (offset_reg == 15)
                         goto unimpl;
-                    if (post_index || pre_index)
+                    if ((post_index || pre_index) && (offset_reg == base_reg || (is_load && offset_reg == data_reg)))
                         goto unimpl;
                     emit_mov_x86reg_armreg(REG_ARG1, base_reg);
-                    emit_alu_x86reg_armreg(offset_op, REG_ARG1, offset_reg);
+                    if (!post_index)
+                        emit_alu_x86reg_armreg(offset_op, REG_ARG1, offset_reg);
                 }
 
                 if (is_load) {
@@ -523,8 +558,46 @@ no_condition:
                     emit_call_nosave((uintptr_t)write_half_asm);
                 }
 
-                if (post_index || pre_index)
-                    emit_alu_armreg_immediate(offset_op, base_reg, ((insn & 0x0F) | (insn >> 4 & 0xF0)));
+                if (post_index || pre_index) {
+                    if (insn & (1 << 22))
+                        emit_alu_armreg_immediate(offset_op, base_reg, ((insn & 0x0F) | (insn >> 4 & 0xF0)));
+                    else {
+                        emit_mov_x86reg_armreg(EAX, insn & 0x0F);
+                        emit_alu_armreg_x86reg(offset_op, base_reg, EAX);
+                    }
+                }
+            }
+        } else if ((insn & 0xF900090) == 0x1000080) {
+            /* SMLAxy, SMLAWy, SMULWy, SMLALxy, SMULxy: multiplications with 16 bit halves */
+            int dest_reg = insn >> 16 & 15, acc_reg = insn >> 12 & 15, half_reg = insn >> 8 & 15, left_reg = insn & 15;
+            int kind = insn >> 21 & 3, x = insn >> 5 & 1, y = insn >> 6 & 1;
+            if (left_reg == 15 || half_reg == 15 || dest_reg == 15 || acc_reg == 15)
+                goto unimpl;
+            if (kind == 2 && acc_reg == dest_reg)
+                goto unimpl;
+
+            emit_movsx_half(ECX, half_reg, y, kind == 1);
+            if (kind == 1) {
+                emit_byte(0x48);                                        // movsxd rax, dword [left_reg]
+                emit_byte(0x63);
+                emit_modrm_armreg(EAX, left_reg);
+                emit_imul_x86reg_x86reg(EAX, ECX, true);
+                emit_byte(0x48);                                        // sar rax, 16
+                emit_shift_x86reg(SAR, EAX, 16);
+            } else {
+                emit_movsx_half(EAX, left_reg, x, false);
+                emit_imul_x86reg_x86reg(EAX, ECX, false);
+            }
+            if (kind == 2) {                                            // SMLALxy
+                emit_byte(0x99);                                        // cdq
+                emit_alu_armreg_x86reg(ADD, acc_reg, EAX);
+                emit_alu_armreg_x86reg(ADC, dest_reg, EDX);
+            } else {
+                if (kind == 0 || (kind == 1 && !x)) {                   // with accumulation
+                    emit_alu_x86reg_armreg(ADD, EAX, acc_reg);
+                    emit_set_q_if_overflow();
+                }
+                emit_mov_armreg_x86reg(dest_reg, EAX);
             }
         } else if ((insn & 0xD900000) == 0x1000000) {
             if ((insn & 0xFFFFFD0) == 0x12FFF10) {
@@ -855,9 +928,7 @@ data_proc_done:
             int data_reg = insn >> 12 & 15;
 
             if (pre_index || post_index) {
-                // Pre-indexed addressing is broken (maybe data abort issues?)
-                if (pre_index) break;
-                if (pre_index && post_index) break;
+                if (pre_index && post_index) break;                     // LDRT, STRT
                 if (base_reg == 15) break;
                 if (is_load && base_reg == data_reg) break;
             }
@@ -867,6 +938,8 @@ data_proc_done:
 
                 int offset_reg = insn & 15;
                 int shift_type = insn >> 5 & 3;
+                if (offset_reg == 15) break;
+                if ((pre_index || post_index) && (offset_reg == base_reg || (is_load && offset_reg == data_reg))) break;
                 static const uint8_t shift_table[] = { SHL, SHR, SAR, ROR };
                 int count;
 
@@ -884,13 +957,13 @@ data_proc_done:
                 else
                     emit_mov_x86reg_armreg(REG_ARG1, base_reg);
 
-                if (count == 0 && !pre_index && !post_index) {
+                if (post_index) {
+                } else if (count == 0) {
                     emit_alu_x86reg_armreg(offset_op, REG_ARG1, offset_reg);
                 } else {
                     emit_mov_x86reg_armreg(ECX, offset_reg);
                     emit_shift_x86reg(shift_table[shift_type], ECX, count);
-                    if (!post_index)
-                        emit_alu_x86reg_x86reg(offset_op, REG_ARG1, ECX);
+                    emit_alu_x86reg_x86reg(offset_op, REG_ARG1, ECX);
                 }
             } else {
                 // Offset is immediate
@@ -920,10 +993,13 @@ data_proc_done:
                 emit_call_nosave(is_byteop ? (uintptr_t)write_byte_asm : (uintptr_t)write_word_asm);
             }
 
-            if (pre_index || post_index) { // Writeback
-                if (insn & (1 << 25)) // Register offset
+            if (pre_index || post_index) { // Writeback: after the access, which can end in a data abort
+                if (insn & (1 << 25)) { // Register offset: again, the call keeps no register
+                    static const uint8_t shift_table[] = { SHL, SHR, SAR, ROR };
+                    emit_mov_x86reg_armreg(ECX, insn & 15);
+                    emit_shift_x86reg(shift_table[insn >> 5 & 3], ECX, insn >> 7 & 31);
                     emit_alu_armreg_x86reg(offset_op, base_reg, ECX);
-                else // Immediate offset
+                } else // Immediate offset
                     emit_alu_armreg_immediate(offset_op, base_reg, insn & 0xFFF);
             }
 
@@ -1018,6 +1094,8 @@ data_proc_done:
             cond_jmp_offset[-1] = out - cond_jmp_offset;
         }
 
+        cycles_buffer[outj - jtbl_buffer] = (uint16_t)cc_insn(insn);
+        if (insnp > start_insnp) cycles_buffer[outj - jtbl_buffer - 1] += (uint16_t)cc_wait(insnp[-1], insn);
         RAM_FLAGS(insnp) |= (RF_CODE_TRANSLATED | next_index << RFS_TRANSLATION_INDEX);
         pc += 4;
         insnp++;
@@ -1046,11 +1124,22 @@ branch_unconditional:
     //jump_table[0] is pointer to code on pc=start_ptr
     //jump_table[1] is pointer to code on pc=start_ptr+4
     translation_table[index].jump_table = (void**) jtbl_bufptr;
+    uint16_t *cycles = cycles_buffer + (jtbl_bufptr - jtbl_buffer);
+    for (ptrdiff_t k = insnp - start_insnp - 2; k >= 0; --k)
+        cycles[k] += cycles[k + 1];
+    translation_table[index].unused = (uintptr_t)cycles;
     translation_table[index].start_ptr  = start_insnp;
+    translation_table[index].start_va   = start_pc;
     translation_table[index].end_ptr    = insnp;
 
     insn_bufptr = out;
     jtbl_bufptr = outj;
+}
+
+bool translation_fits(uint32_t pc, const uint32_t *insnp)
+{
+    const struct translation *t = &translation_table[RAM_FLAGS(insnp) >> RFS_TRANSLATION_INDEX];
+    return pc - (uint32_t)((const uint8_t *)insnp - (const uint8_t *)t->start_ptr) == t->start_va;
 }
 
 void flush_translations() {
@@ -1095,8 +1184,26 @@ void translate_fix_pc() {
     for(unsigned int i = 0; ret_eip > translation_table[index].jump_table[i] && i < translation_insts; ++i)
         arm.reg[15] += 4;
 
-    cycle_count_delta -= ((uintptr_t)translation_table[index].end_ptr - (uintptr_t)insnp) >> 2;
+    if (cc_on)
+        cycle_count_delta -= ((uint16_t *)translation_table[index].unused)[insnp - translation_table[index].start_ptr];
+    else
+        cycle_count_delta -= ((uintptr_t)translation_table[index].end_ptr - (uintptr_t)insnp) >> 2;
     in_translation_rsp = NULL;
 
     assert(!(arm.cpsr_low28 & 0x20));
+}
+
+/* the address of the instruction being executed, from inside a memory access */
+uint32_t translate_where(void) {
+    if (!in_translation_rsp)
+        return arm.reg[15];
+    uint32_t flags = RAM_FLAGS(in_translation_pc_ptr);
+    if (!(flags & RF_CODE_TRANSLATED))
+        return arm.reg[15];
+    int index = flags >> RFS_TRANSLATION_INDEX;
+    uint32_t *start = translation_table[index].start_ptr, n = translation_table[index].end_ptr - start;
+    uint32_t pc = arm.reg[15] - (uint32_t)((uint8_t*) in_translation_pc_ptr - (uint8_t*) start);
+    for (uint32_t i = 0; i < n && (void *)in_translation_rsp[-1] > (void *)translation_table[index].jump_table[i]; ++i)
+        pc += 4;
+    return pc;
 }

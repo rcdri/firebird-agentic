@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "mmu.h"
 #include "mem.h"
+#include "cpucost.h"
 #include "os/os.h"
 
 /* Copy of translation table in memory (hack to approximate effect of having a TLB) */
@@ -258,6 +259,7 @@ void *addr_cache_miss(uint32_t virt, bool writing, fault_proc *fault) {
 }
 
 void addr_cache_flush() {
+    cc_map_changed();
     if (arm.control & 1) {
         void *table = phys_mem_ptr(arm.translation_table_base, 0x4000);
         if (!table)
@@ -270,5 +272,7 @@ void addr_cache_flush() {
         addr_cache_invalidate(offset);
     }
 
-    flush_translations();
+#ifndef __x86_64__
+    flush_translations();       /* (there every translation knows its address) */
+#endif
 }

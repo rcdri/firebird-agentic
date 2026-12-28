@@ -17,9 +17,13 @@
 #include "mem.h"
 #include "mmu.h"
 #include "translate.h"
+#include "bench.h"
+#include "cpucost.h"
 
 // Global CPU state
 struct arm_state arm;
+bool fb_force_synaptics = false, fb_sendlog = false;
+uint32_t fb_trace_pc = 0;
 
 void cpu_arm_loop()
 {
@@ -45,6 +49,39 @@ void cpu_arm_loop()
         #endif
 
         uint32_t *flags_ptr = &RAM_FLAGS(p);
+        if(bench_code_changed)
+            bench_code_runs(phys_mem_addr(p));
+
+        /* fbctl --synaptics: a pre-AK CX II. TI-OS 6.4.0.74 reads the HW flags
+         * with 0x100115fc (manuf field 5400; its touchpad driver probes and
+         * Ndless's has_captivate both use it): clear bit 0 as it returns, and
+         * switch the emulated pad to the Synaptics protocol at the same moment
+         * (after the boot ROM, which reads the pad's keys with the real flags). */
+        if(fb_force_synaptics && arm.reg[15] == 0x10011624)
+        {
+            *flags_ptr |= RF_CODE_NO_TRANSLATE;
+            arm.reg[0] &= ~1u;
+            features &= ~1u;
+        }
+        if(fb_trace_pc && arm.reg[15] == fb_trace_pc)
+        {
+            *flags_ptr |= RF_CODE_NO_TRANSLATE;
+            extern long long fb_now_us(void);
+            printf("[trace %08x r0=%x r1=%x r2=%x r3=%x lr=%08x sp=%08x t=%lld]\n", fb_trace_pc, arm.reg[0], arm.reg[1], arm.reg[2], arm.reg[3], arm.reg[14], arm.reg[13], fb_now_us());
+        }
+        /* fbctl --sendlog: TI-OS 6.4.0.74's SendMouse passes its results to a
+         * disabled debug print (0x1001c454): show them */
+        if(fb_sendlog && arm.reg[15] == 0x1001c454)
+        {
+            *flags_ptr |= RF_CODE_NO_TRANSLATE;
+            if(arm.reg[0] == 0x10af0924)
+            {
+                uint32_t *sp = (uint32_t *)virt_mem_ptr(arm.reg[13], 20);
+                if(sp)
+                    printf("[send tx=%d ty=%d mx=%d my=%d ax=%d ay=%d ix=%d iy=%d]\n", (int)arm.reg[1], (int)arm.reg[2],
+                           (int)arm.reg[3], (int)sp[0], (int)sp[1], (int)sp[2], (int)sp[3], (int)sp[4]);
+            }
+        }
 
         /* Force use of capTIvate on 5.2.0.722 CX II CAS
         if(arm.reg[15] == 0x100114D4)
@@ -73,6 +110,8 @@ void cpu_arm_loop()
             }
             else
             {
+                if((*flags_ptr & RF_EXEC_BREAKPOINT) && bench_debugger(DBG_EXEC_BREAKPOINT, 0))
+                    goto run_instruction;      /* a tracepoint: go on */
                 if(*flags_ptr & RF_EXEC_BREAKPOINT)
                     gui_debug_printf("Breakpoint at 0x%08x\n", arm.reg[15]);
                 enter_debugger:
@@ -86,6 +125,10 @@ void cpu_arm_loop()
         else if(do_translate && !(*flags_ptr & DONT_TRANSLATE) && (*flags_ptr & RF_CODE_EXECUTED))
             translate(arm.reg[15], &p->raw);
 
+#ifdef __x86_64__
+        if((*flags_ptr & RF_CODE_TRANSLATED) && !translation_fits(arm.reg[15], &p->raw))
+            flush_translations();
+#endif
         // If the instruction is translated, use the translation
         if((~cpu_events & EVENT_DEBUG_STEP) && *flags_ptr & RF_CODE_TRANSLATED)
         {
@@ -100,8 +143,12 @@ void cpu_arm_loop()
 	*flags_ptr |= RF_CODE_EXECUTED;
 #endif
 
+        run_instruction:
+        if(cc_on)
+            cc_run(arm.reg[15], 4, cc_insn(p->raw));
+        else
+            ++cycle_count_delta;
         arm.reg[15] += 4; // Increment now to account for the pipeline
-        ++cycle_count_delta;
         do_arm_instruction(*p);
     }
 }
@@ -119,6 +166,7 @@ void fix_pc_for_fault()
 void prefetch_abort(uint32_t mva, uint8_t status)
 {
     warn("Prefetch abort: address=%08x status=%02x\n", mva, status);
+    bench_exception(3, mva, status);
     arm.reg[15] += 4;
     // Fault address register not changed
     arm.instruction_fault_status = status;
@@ -131,6 +179,7 @@ void prefetch_abort(uint32_t mva, uint8_t status)
 void data_abort(uint32_t mva, uint8_t status)
 {
     fix_pc_for_fault();
+    bench_exception(4, mva, status);
     warn("Data abort: address=%08x status=%02x instruction at %08x\n", mva, status, arm.reg[15]);
     arm.reg[15] += 8;
     arm.fault_address = mva;
@@ -143,6 +192,7 @@ void undefined_instruction()
 {
     fix_pc_for_fault();
     warn("Undefined instruction at %08x\n", arm.reg[15]);
+    bench_exception(1, arm.reg[15], 0);
     arm.reg[15] += current_instr_size;
     cpu_exception(EX_UNDEFINED);
     return_to_loop();

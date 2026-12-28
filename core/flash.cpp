@@ -4,12 +4,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <zlib.h>
+
 #include <algorithm>
 
+#include "bench.h"
+#include "cpucost.h"
+#include "schedule.h"
 #include "emu.h"
 #include "fieldparser.h"
 #include "flash.h"
 #include "mem.h"
+#include "cx2.h"
 #include "cpu.h"
 #include "os/os.h"
 
@@ -457,6 +463,17 @@ bool flash_save_changes() {
     fflush(flash_file);
     gui_status_printf("Flash: Saved %d modified blocks", count);
     return true;
+}
+
+/* bench: a copy of the storage as it is now. (flash_save_changes would change the image that every
+ * snapshot made so far counts on.) */
+bool flash_copy_to(const char *filename)
+{
+    FILE *f = fopen_utf8(filename, "wb");
+    if (!f)
+        return false;
+    bool ok = fwrite(nand_data, nand.metrics.page_size * nand.metrics.num_pages, 1, f) == 1;
+    return fclose(f) == 0 && ok;
 }
 
 int flash_save_as(const char *filename) {
@@ -1227,6 +1244,35 @@ void flash_spi_reset()
     static_assert(sizeof(param_page_micron) == 256, "");
 }
 
+/* bench: the chip is not done at once (bench_flash_ns). It says so in its status
+ * register, and the controller's FIFO fills and empties at the speed of the bus. */
+static uint64_t flash_ready_at, flash_xfer_at;
+static unsigned flash_xfer_ns;
+/* At the start and after a snapshot is loaded the clock jumps (it begins below zero, so
+ * only differences count): what was left then is applied when the chip is used first. */
+static bool flash_clock_new = true;
+static uint64_t flash_ready_in, flash_xfer_ago;
+static uint32_t flash_saved_tick, flash_saved_rate;     /* when that was, in CPU ticks of the second */
+static uint64_t flash_now()
+{
+    uint64_t now = bench_now_ns();
+    if(flash_clock_new)
+    {
+        uint64_t then = now;
+        const uint32_t rate = sched.clock_rates[CLOCK_CPU], tick = sched.next_cputick + cycle_count_delta;
+        if(flash_saved_rate == rate)
+            then -= (tick - flash_saved_tick + (tick < flash_saved_tick ? rate : 0)) * 1000000000ull / rate;
+        flash_clock_new = false;
+        flash_ready_at = then + flash_ready_in;
+        flash_xfer_at = then - flash_xfer_ago;
+    }
+    return now;
+}
+static bool flash_busy() { uint64_t now = flash_now(); return (int64_t)(flash_ready_at - now) > 0; }
+static uint64_t flash_did_at;
+static void flash_works(int what) { flash_did_at = flash_now(); flash_ready_at = flash_did_at + bench_flash_ns[what]; ++bench_flash_did[what]; }
+double flash_idle_ms() { return bench_flash_did[0] + bench_flash_did[1] + bench_flash_did[2] ? (double)(flash_now() - flash_did_at) / 1e6 : 1e9; }
+
 static uint8_t flash_spi_transceive(uint8_t data = 0x00)
 {
     uint8_t ret = 0;
@@ -1289,6 +1335,7 @@ static uint8_t flash_spi_transceive(uint8_t data = 0x00)
             {
                 auto page_size = param_page_micron.page_data_size + param_page_micron.page_spare_size;
                 memcpy(nand.nand_buffer, &nand_data[nand.spi.address * page_size], page_size);
+                flash_works(0);
                 break;
             }
             case FlashSPICmd::BLOCK_ERASE:
@@ -1301,6 +1348,7 @@ static uint8_t flash_spi_transceive(uint8_t data = 0x00)
                 auto block_number = nand.spi.address / param_page_micron.pages_per_block;
                 memset(nand_data + (block_number * block_size), 0xFF, block_size);
                 nand.nand_block_modified[block_number] = true;
+                flash_works(2);
                 break;
             }
             case FlashSPICmd::PROGRAM_EXECUTE:
@@ -1314,6 +1362,7 @@ static uint8_t flash_spi_transceive(uint8_t data = 0x00)
                     page_pointer[i] &= nand.nand_buffer[i];
 
                 nand.nand_block_modified[nand.spi.address / param_page_micron.pages_per_block] = true;
+                flash_works(1);
                 break;
             }
             case FlashSPICmd::READ_FROM_CACHE:
@@ -1361,7 +1410,8 @@ static uint8_t flash_spi_transceive(uint8_t data = 0x00)
                 ret = 0;
                 break;
             case 0xC0: // Status
-                ret = nand.nand_writable << 1;
+                ret = nand.nand_writable << 1 | flash_busy();
+                if(ret & 1) cc_wait_ns(flash_ready_at - flash_now());       // TI-OS asks until it is done
                 break;
             default:
                 warn("Unknown status register %x\n", nand.spi.address);
@@ -1470,7 +1520,12 @@ uint32_t spinand_cx2_read_word(uint32_t addr)
     case 0x010: // REG_CTRL: Control
         return nand_cx2_state.ctrl;
     case 0x018: // REG_STR: Status
-        return 0b11; // Data available, FIFO not full
+    {   // Data available, FIFO not full: 32 words at a time, as the bus delivers or takes them
+        uint32_t todo = nand_cx2_state.len_cur, done = nand_cx2_state.len - todo;
+        uint64_t now = flash_now(), t = now - flash_xfer_at;
+        bool got = t >= (uint64_t)(done + std::min(todo, 128u)) * flash_xfer_ns, room = t >= (uint64_t)done * flash_xfer_ns;
+        return got | room << 1;
+    }
     case 0x020: // REG_ICR: Interrupt control
         return nand_cx2_state.icr;
     case 0x024: // REG_ISR: Interrupt status
@@ -1499,6 +1554,62 @@ uint32_t spinand_cx2_read_word(uint32_t addr)
     }
 
     return bad_read_word(addr);
+}
+
+/* bench: the controller's state, at the end of a snapshot, and the point in the second. Without it a transfer that is
+ * under way is lost, and TI-OS takes its flash chip for broken. Also which touchpad and (above bit 8) which display it is.
+ * Older snapshots end before it. */
+struct flash_ctrl_snapshot { uint32_t size; struct nand_cx2_state state; uint64_t ready_in, xfer_ago; uint32_t xfer_ns, cputick, rate, synaptics;
+                             struct nand_spi spi; uint8_t buffer[sizeof(nand.nand_buffer)]; };
+
+bool flash_ctrl_busy()
+{
+    return flash_busy();
+}
+
+bool flash_ctrl_suspend(emu_snapshot *snapshot)
+{
+    flash_ctrl_snapshot s;
+    memset(&s, 0, sizeof(s));
+    s.size = sizeof(s);
+    s.state = nand_cx2_state;
+    uint64_t now = flash_now();
+    s.ready_in = flash_busy() ? flash_ready_at - now : 0;
+    s.xfer_ago = now - flash_xfer_at;
+    s.xfer_ns = flash_xfer_ns;
+    s.spi = nand.spi;                                       /* these two are in NAND, too, but loading resets the devices after that */
+    memcpy(s.buffer, nand.nand_buffer, sizeof(s.buffer));
+    s.cputick = sched.next_cputick + cycle_count_delta;     /* how far into the second */
+    s.rate = sched.clock_rates[CLOCK_CPU];
+    s.synaptics = fb_force_synaptics | cx2_lcd_id << 8;
+    return snapshot_write(snapshot, &s, sizeof(s));
+}
+
+bool flash_ctrl_resume(const emu_snapshot *snapshot)
+{
+    flash_ctrl_snapshot s;
+    memset(&nand_cx2_state, 0, sizeof(nand_cx2_state));
+    flash_clock_new = true;
+    sched_resumed_at = flash_saved_tick = flash_saved_rate = 0;
+    flash_ready_in = flash_xfer_ago = 0;
+    flash_xfer_ns = 0;
+    int n = gzread((gzFile)snapshot->stream_handle, &s, sizeof(s));
+    if(n == 0)
+        return true;
+    if(n != (int)sizeof(s) || s.size != sizeof(s))
+        return false;
+    nand_cx2_state = s.state;
+    flash_ready_in = s.ready_in;
+    flash_xfer_ago = s.xfer_ago;
+    flash_xfer_ns = s.xfer_ns;
+    nand.spi = s.spi;
+    memcpy(nand.nand_buffer, s.buffer, sizeof(s.buffer));
+    sched_resumed_at = flash_saved_tick = s.cputick;
+    flash_saved_rate = s.rate;
+    if(s.synaptics & 1)
+        fb_force_synaptics = true;
+    cx2_lcd_id = s.synaptics >> 8;
+    return true;
 }
 
 uint8_t spinand_cx2_read_byte(uint32_t addr)
@@ -1548,8 +1659,11 @@ void spinand_cx2_write_word(uint32_t addr, uint32_t value)
                 if(nand_cx2_state.cmd & 0x8)
                     break; // Only once
             }
-            while(nand_cx2_state.rdsr & (1 << nand_cx2_state.wip));
+            while((nand_cx2_state.rdsr & (1 << nand_cx2_state.wip)) && !flash_busy());
         }
+
+        flash_xfer_at = flash_now();
+        flash_xfer_ns = bench_flash_ns[3] * (cmd == 0x6B || cmd == 0x32 || cmd == 0x34 ? 1 : 4);
 
         if(nand_cx2_state.len_cur == 0)
             spinand_cx2_set_cs(cs, false);

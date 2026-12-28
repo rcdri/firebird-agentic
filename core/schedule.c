@@ -18,6 +18,8 @@ static inline uint32_t muldiv(uint32_t a, uint32_t b, uint32_t c) {
 #endif
 }
 
+uint32_t sched_resumed_at;
+
 void sched_reset(void) {
     const uint32_t def_rates[] = { 0, 0, 0, 27000000, 12000000, 32768 };
     memcpy(sched.clock_rates, def_rates, sizeof(def_rates));

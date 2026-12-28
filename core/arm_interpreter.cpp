@@ -5,6 +5,15 @@
 #include "cpudefs.h"
 #include "debug.h"
 #include "mmu.h"
+#include "cpucost.h"
+
+/* the data cache of cpucost.c sees these accesses, too */
+#define read_byte(a)     (cc_touch(a, 0), read_byte(a))
+#define read_half(a)     (cc_touch(a, 0), read_half(a))
+#define read_word(a)     (cc_touch(a, 0), read_word(a))
+#define write_byte(a, v) (cc_touch(a, 1), write_byte(a, v))
+#define write_half(a, v) (cc_touch(a, 1), write_half(a, v))
+#define write_word(a, v) (cc_touch(a, 1), write_word(a, v))
 
 // Detect overflow after an addition or subtraction
 #define ADD_OVERFLOW(left, right, sum) ((int32_t)(((left) ^ (sum)) & ((right) ^ (sum))) < 0)

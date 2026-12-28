@@ -65,6 +65,7 @@ bool keypad_resume(const emu_snapshot *snapshot);
 void keypad_set_key(int row, int col, bool state);
 void keypad_int_check();
 void keypad_on_pressed();
+void touchpad_power_changed(void);      // after a GPIO was written
 uint32_t keypad_read(uint32_t addr);
 void keypad_write(uint32_t addr, uint32_t value);
 void touchpad_cx_reset(void);

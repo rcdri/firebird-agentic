@@ -39,6 +39,8 @@ extern uint32_t cpu_events __asm__("cpu_events");
 extern bool exiting, debug_on_start, debug_on_warn, print_on_warn;
 extern BootOrder boot_order;
 extern bool do_translate;
+extern bool fb_force_synaptics, fb_sendlog; // fbctl --synaptics, --sendlog (cpu.cpp)
+extern uint32_t fb_trace_pc; // fbctl trace ADDR (cpu.cpp)
 extern uint32_t product, features, asic_user_flags;
 
 #define FEATURE_CX 0x05

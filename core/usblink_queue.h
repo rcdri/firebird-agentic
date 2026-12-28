@@ -23,6 +23,8 @@ extern "C" void usblink_queue_do();
 
 // Resets usblink as well
 void usblink_queue_reset();
+// The connection is gone: the request that was running has failed, the others wait for the next one
+void usblink_queue_abort();
 unsigned int usblink_queue_size();
 
 #endif // USBLINK_QUEUE_H

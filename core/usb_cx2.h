@@ -65,6 +65,19 @@ typedef struct usb_cx2_state {
 extern struct usb_cx2_state usb_cx2;
 
 void usb_cx2_reset(void);
+extern int usb_cx2_trace;
+extern void (*usb_cx2_host_hook)(uint8_t ep, const uint8_t *data, size_t size);
+extern void (*usb_cx2_cx_hook)(bool done, bool stall);
+extern void (*usb_cx2_reg_hook)(uint32_t off, uint32_t old, uint32_t value);
+extern bool (*usb_cx2_drained_hook)(int fifo);
+/* The device has emptied one of its FIFOs. */
+extern void (*usb_cx2_flushed_hook)(int fifo);
+/* How many packets does the endpoint hold that the computer has not fetched? With two its FIFO is full, and the program's next DMA waits until
+ * usb_cx2_in_taken() is called. */
+extern int (*usb_cx2_unread_hook)(int ep);
+void usb_cx2_in_taken(void);
+extern bool usb_cx2_host_mode;
+bool usb_cx2_host_out(uint8_t ep, const uint8_t *packet, size_t size);
 
 typedef struct emu_snapshot emu_snapshot;
 bool usb_cx2_suspend(emu_snapshot *snapshot);
@@ -76,9 +89,12 @@ uint32_t usb_cx2_read_word(uint32_t addr);
 void usb_cx2_write_word(uint32_t addr, uint32_t value);
 
 void usb_cx2_bus_reset_on();
+void usb_cx2_events(uint32_t otgisr, uint32_t gisr2);       // bench: something happens at the port or on the bus
+extern bool usb_cx2_silent;                                 // bench: the computer never asks endpoint 1 for data
 void usb_cx2_bus_reset_off();
 void usb_cx2_receive_setup_packet(const struct usb_setup *packet);
 bool usb_cx2_packet_to_calc(uint8_t ep, const uint8_t *packet, size_t size);
+void usb_cx2_tick();
 
 #ifdef __cplusplus
 }

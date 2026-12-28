@@ -9,6 +9,7 @@
 
 #include <zlib.h>
 
+#include "cpucost.h"
 #include "emu.h"
 #include "translate.h"
 #include "debug.h"
@@ -19,6 +20,7 @@
 #include "schedule.h"
 #include "misc.h"
 #include "mem.h"
+#include "bench.h"
 
 /* cycle_count_delta is a (usually negative) number telling what the time is relative
  * to the next scheduled event. See sched.c */
@@ -92,9 +94,15 @@ __attribute__((noreturn))
 void error(const char *fmt, ...) {
     va_list va;
     va_start(va, fmt);
-    gui_debug_printf("Error (%08x): ", arm.reg[15]);
-    gui_debug_vprintf(fmt, va);
-    gui_debug_printf("\n");
+    if (bench_headless) {
+        printf("[EMULATOR ERROR %08x: ", arm.reg[15]);
+        vprintf(fmt, va);
+        printf("]\n");
+    } else {
+        gui_debug_printf("Error (%08x): ", arm.reg[15]);
+        gui_debug_vprintf(fmt, va);
+        gui_debug_printf("\n");
+    }
     va_end(va);
     debugger(DBG_EXCEPTION, 0);
     cpu_events |= EVENT_RESET;
@@ -107,6 +115,7 @@ void return_to_loop()
 }
 
 extern "C" void usblink_timer();
+void usbmsc_host_timer();
 
 // Store the last time the throttle event happened
 static auto last_throttle = std::chrono::steady_clock::now();
@@ -123,6 +132,7 @@ void throttle_interval_event(int index)
     const auto virt_throttle_interval = std::chrono::milliseconds(10);
 
     usblink_timer();
+    usbmsc_host_timer();
 
     usblink_queue_do();
 
@@ -241,6 +251,9 @@ bool emu_start(unsigned int port_gdb, unsigned int port_rdbg, const char *snapsh
                 || !cpu_resume(&snapshot)
                 || !memory_resume(&snapshot)
                 || !sched_resume(&snapshot)
+                || !flash_ctrl_resume(&snapshot)
+                || !cc_resume(&snapshot)
+                || !bench_sleep_resume(&snapshot)
                 // Verify that EOF is next
                 || gzread(gzf, &dummy, sizeof(dummy)) != 0
                 || !gzeof(gzf))
@@ -339,7 +352,9 @@ void emu_loop(bool reset)
     addr_cache_flush();
     flush_translations();
 
-    sched_update_next_event(0);
+    /* bench: go on at the same point of the second a snapshot was taken at (0 for older ones) */
+    sched_update_next_event(sched_resumed_at);
+    sched_resumed_at = 0;
 
     exiting = false;
 
@@ -347,9 +362,11 @@ void emu_loop(bool reset)
 
     while (!exiting) {
         sched_process_pending_events();
+        if (bench_clock_due) bench_apply_cpu_hz();
         while (!exiting && cycle_count_delta < 0) {
             if (cpu_events & EVENT_RESET) {
                 gui_status_printf("Reset");
+                bench_reset("reset requested");
                 goto reset;
             }
 
@@ -419,7 +436,10 @@ bool emu_suspend(const char *file)
             || !flash_suspend(&snapshot)
             || !cpu_suspend(&snapshot)
             || !memory_suspend(&snapshot)
-            || !sched_suspend(&snapshot))
+            || !sched_suspend(&snapshot)
+            || !flash_ctrl_suspend(&snapshot)
+            || !cc_suspend(&snapshot)
+            || !bench_sleep_suspend(&snapshot))
     {
         gzclose(gzf);
         return false;

@@ -6,6 +6,8 @@
 #include "schedule.h"
 #include "interrupt.h"
 #include "keypad.h"
+#include "bench.h"
+#include "cpucost.h"
 
 /* 90140000 */
 struct aladdin_pmu_state aladdin_pmu;
@@ -22,7 +24,7 @@ void aladdin_pmu_reset(void) {
 	aladdin_pmu.noidea[6] = 0x100;
 	aladdin_pmu.noidea[7] = 0x10;
 
-	uint32_t cpu = 396000000;
+	uint32_t cpu = bench_cpu_hz ? bench_cpu_hz : 396000000;
 	sched.clock_rates[CLOCK_CPU] = cpu;
 	sched.clock_rates[CLOCK_AHB] = cpu / 2;
 	sched.clock_rates[CLOCK_APB] = cpu / 4;
@@ -33,15 +35,23 @@ static void aladdin_pmu_update_int()
 	int_set(INT_POWER, aladdin_pmu.int_state != 0);
 }
 
+static uint32_t aladdin_pmu_read_(uint32_t addr);
 uint32_t aladdin_pmu_read(uint32_t addr)
 {
-	uint32_t offset = addr & 0xFFFF;
+	uint32_t v = aladdin_pmu_read_(addr);
+	return v;
+}
+static uint32_t aladdin_pmu_read_(uint32_t addr)
+{
+	uint32_t offset = addr & 0xFFFF, bv;
+	if(bench_pmu_read(offset, &bv))
+		return bv;
 	if(offset < 0x100)
 	{
 		switch (addr & 0xFF)
 		{
-		case 0x00: return 0x040000; // Wakeup reason
-		case 0x04: return 0; // No idea
+		case 0x00: return bench_wake_reason;
+		case 0x04: return bench_wake_mask;
 		case 0x08: return 0x2000;
 		case 0x20: return aladdin_pmu.disable[0];
 		case 0x24: return aladdin_pmu.int_state;
@@ -55,8 +65,8 @@ uint32_t aladdin_pmu_read(uint32_t addr)
 	else if(offset == 0x80C) // also efuse
 		return asic_user_flags << 20; // Has to match the 80E0 field in OS images
 	else if(offset == 0x810)
-		/* Bit 8 clear when ON key pressed */
-		return 0x11 | ((keypad.key_map[0] & 1<<9) ? 0 : 0x100);
+		/* Bit 8 clear when ON key pressed, bit 4: 5 V at the port (TI-OS's USB driver starts differently without) */
+		return 0x01 | (bench_port_power() ? 0x10 : 0) | ((keypad.key_map[0] & 1<<9) ? 0 : 0x100);
 	else if(offset >= 0x800 && offset < 0x900)
 		return aladdin_pmu.noidea[(offset & 0xFF) >> 2];
 
@@ -66,18 +76,21 @@ uint32_t aladdin_pmu_read(uint32_t addr)
 void aladdin_pmu_write(uint32_t addr, uint32_t value)
 {
 	uint32_t offset = addr & 0xFFFF;
+	if(bench_pmu_write(offset, value))
+		return;
 	if(offset < 0x100)
 	{
 		switch (offset & 0xFF)
 		{
-		case 0x00: return;
-		case 0x04: return; // No idea
+		case 0x00: return; // TI-OS writes ffffffff here: the next reason
+		case 0x04: bench_wake_mask = value; return;
 		case 0x08: return;
 		case 0x20:
 			if(value & 2)
 			{
 				/* enter sleep, jump to 0 when On pressed. */
 				cpu_events |= EVENT_SLEEP;
+				if(bench_headless) bench_falls_asleep();
 				// Without this, the clocks are wrong
 				aladdin_pmu_reset();
 			}
@@ -171,8 +184,13 @@ void cx2_backlight_write(uint32_t addr, uint32_t value)
 }
 
 /* 90040000: FTSSP010 SPI controller connected to the LCD.
-   Only the bare minimum to get the OS to boot is implemented. */
+   Only the bare minimum to get the OS to boot is implemented, and command 04, "read display ID", by which TI-OS
+   tells its 14 screens apart. It clocks words of 9 bits: the first bit after the command is not used, then come
+   the 24 bits of the ID. */
 struct cx2_lcd_spi_state cx2_lcd_spi;
+uint32_t cx2_lcd_id = 0xff05ff;         /* "LXD IPS", the only one with start commands of its own; 0: "Unknown Display" */
+static uint16_t lcd_rx[16];             /* what came in while the last words went out */
+static unsigned lcd_rx_n, lcd_id_word;
 
 uint32_t cx2_lcd_spi_read(uint32_t addr)
 {
@@ -180,8 +198,16 @@ uint32_t cx2_lcd_spi_read(uint32_t addr)
 	{
 	case 0x0C: // REG_SR
 	{
-		uint32_t ret = 0x10 | (cx2_lcd_spi.busy ? 0x04 : 0x02);
+		uint32_t ret = (lcd_rx_n ? lcd_rx_n << 4 : 0x10) | (cx2_lcd_spi.busy ? 0x04 : 0x02);
 		cx2_lcd_spi.busy = false;
+		return ret;
+	}
+	case 0x18: // REG_DR
+	{
+		if (!lcd_rx_n) return 0;
+		uint32_t ret = lcd_rx[0];
+		memmove(lcd_rx, lcd_rx + 1, sizeof(lcd_rx) - sizeof(lcd_rx[0]));
+		--lcd_rx_n;
 		return ret;
 	}
 	default:
@@ -192,13 +218,20 @@ uint32_t cx2_lcd_spi_read(uint32_t addr)
 
 void cx2_lcd_spi_write(uint32_t addr, uint32_t value)
 {
-	(void) value;
-
 	switch (addr & 0xFF)
 	{
-	case 0x18: // REG_DR
-		cx2_lcd_spi.busy = true;
+	case 0x08: // REG_CR2
+		if (value & 0xC) lcd_rx_n = lcd_id_word = 0;            // clear the FIFOs
 		break;
+	case 0x18: // REG_DR
+	{
+		cx2_lcd_spi.busy = true;
+		uint32_t in = !lcd_id_word ? 0 : (lcd_id_word == 3 ? cx2_lcd_id << 2 : cx2_lcd_id >> (25 - 9 * lcd_id_word)) & 0x1FF;
+		if (lcd_id_word && ++lcd_id_word > 3) lcd_id_word = 0;
+		if ((value & 0x1FF) == 0x04 && !lcd_id_word) lcd_id_word = 1;
+		if (lcd_rx_n < 16) lcd_rx[lcd_rx_n++] = (uint16_t)in;
+		break;
+	}
 	default:
 		// Ignored
 		break;
@@ -261,10 +294,9 @@ static void dma_cx2_update()
 		if(!srcp || !dstp)
 			error("Invalid DMA transfer?");
 
-		/* Doesn't trigger any read or write actions, but on HW
-		 * special care has to be taken anyway regarding caches
-		 * and so on, so should be fine. */
-		memcpy(dstp, srcp, total_len);
+		/* Doesn't trigger any read or write actions. What is only in
+		 * the data cache does not get there on HW either. */
+		cc_dma((uint8_t *)dstp, (const uint8_t *)srcp, channel.src, total_len);
 
 		channel.control &= ~1; // Clear start bit
 	}

@@ -125,7 +125,9 @@ typedef struct rtc_state {
     time_t offset;
 } rtc_state;
 
+extern uint32_t (*rtc_time_hook)(void);     /* bench: emulated seconds instead of the host's clock */
 void rtc_reset();
+void rtc_tick(void);        /* bench: looks at the alarm */
 uint32_t rtc_read(uint32_t addr);
 void rtc_write(uint32_t addr, uint32_t value);
 

@@ -10,6 +10,7 @@
 #include "usb_cx2.h"
 #include "usblink.h"
 #include "usblink_cx2.h"
+#include "bench.h"
 #include "os/os.h"
 
 struct packet {
@@ -156,6 +157,7 @@ static usblink_progress_cb current_file_callback;
 static void *current_user_data = NULL;
 
 FILE *put_file = NULL;
+static bool put_file_changed;
 uint32_t put_file_size, put_file_size_orig;
 uint16_t put_file_port;
 enum {
@@ -215,7 +217,14 @@ send_data:
                 out->seqno = next_seqno();
                 uint8_t *data = packet_prepare(out, len + 1);
                 data[0] = File_Contents;
-                (void)fread(data + 1, 1, len, put_file);
+                if (fread(data + 1, 1, len, put_file) != len)
+                {
+                    /* shorter than when it started: not what is left in the buffer */
+                    memset(data + 1, 0, len);
+                    if (!put_file_changed)
+                        printf("[usb file changed while it was being sent]\n");
+                    put_file_changed = true;
+                }
                 usblink_send_packet();
 
                 if(current_file_callback)
@@ -281,6 +290,7 @@ teardown:
     if (put_file)
         fclose(put_file);
     put_file = NULL;
+    put_file_changed = false;
 }
 
 void get_file_next(struct packet *in)
@@ -355,6 +365,18 @@ void get_file_next(struct packet *in)
             if(current_file_callback)
                 current_file_callback(put_file_size == put_file_size_orig ? 100 : -1, current_user_data);
         }
+        break;
+
+    case 0xFF: // There is no such file, or it cannot be read. (After the last packet put_file is NULL.)
+        if(put_file)
+        {
+            fclose(put_file);
+            put_file = NULL;
+
+            if(current_file_callback)
+                current_file_callback(data[1] ? -(int)data[1] : -1, current_user_data);
+        }
+        break;
     }
 }
 
@@ -501,8 +523,9 @@ void usblink_received_packet(const uint8_t *data, uint32_t size) {
         usblink_send_packet();
     }
 
-    /* Ignore disconnects from the LOGIN service */
-    if(in && in->src.service == BSWAP16(0x40DE) && in->dst.service == BSWAP16(0x4050))
+    /* What is not for one of this side's own ports is no answer: the LOGIN service's
+     * disconnects, or the calculator asking the computer for its file service. */
+    if(in && in->dst.service != SID_File && in->dst.service != SID_Dirlist)
         return;
 
     switch(mode)
@@ -571,7 +594,13 @@ bool usblink_put_file(const char *local, const char *remote, usblink_progress_cb
     uint8_t *data = out->data;
     *data++ = File_Put;
     *data++ = 1;
-    data += sprintf((char *)data, "%s", remote) + 1;
+    unsigned int size = sprintf((char *)data, "%s", remote) + 1;
+    data += size;
+    while(size < 9)
+    {
+        *data++ = 0;
+        ++size;
+    }
     *(uint32_t *)data = BSWAP32(put_file_size); data += 4;
     out->data_size = data - out->data;
     usblink_send_packet();
@@ -771,14 +800,23 @@ void usblink_connect() {
         return;
 
     prev_seqno = 0;
+    if (bench_headless && emulate_cx2) {
+        bench_cable(CABLE_LINK);
+        return;
+    }
     usblink_state = 1;
 }
 
 // no easy way to tell when it's ok to turn bus reset off,
 // (putting the device into the default state) so do it on a timer :/
 void usblink_timer() {
+    if (bench_headless && emulate_cx2) {
+        bench_cable_tick();
+        return;
+    }
     switch (usblink_state) {
         case 1:
+            if (bench_port) break;              // a program is still the host there: a computer sees nothing yet
             if(emulate_cx2)
                 usb_cx2_bus_reset_on();
             else

@@ -137,6 +137,21 @@ void usblink_queue_reset()
     usblink_reset();
 }
 
+void usblink_queue_abort()
+{
+    if(busy && !usblink_queue.empty())
+    {
+        usblink_queue_action action = usblink_queue.front();
+        usblink_queue.pop();
+        if(action.dirlist_callback)
+            action.dirlist_callback(nullptr, true, action.user_data);
+        else if(action.progress_callback)
+            action.progress_callback(-1, action.user_data);
+    }
+    busy = false;
+    usblink_reset();
+}
+
 void usblink_queue_add(usblink_queue_action &action)
 {
     usblink_queue.push(action);

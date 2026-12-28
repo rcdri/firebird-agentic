@@ -1,6 +1,8 @@
 #include "cpu.h"
 #include "cpudefs.h"
 #include "mmu.h"
+#include "cpucost.h"
+#include "bench.h"
 
 void do_cp15_mrc(uint32_t insn)
 {
@@ -34,9 +36,11 @@ void do_cp15_mrc(uint32_t insn)
             value = arm.fault_address;
             break;
         case 0x07006A: /* MRC p15, 0, <Rd>, c7, c10, 3: Test and clean DCache */
+            bench_cache_op(BC_CLEAN | BC_ALL, 0);
             value = 1 << 30;
             break;
         case 0x07006E: /* MRC p15, 0, <Rd>, c7, c14, 3: Test, clean, and invalidate DCache */
+            bench_cache_op(BC_CLEAN | BC_DROP | BC_ALL, 0);
             value = 1 << 30;
             break;
         case 0x0D0000: /* MRC p15, 0, <Rd>, c13, c0, 0: Read FCSE PID */
@@ -78,6 +82,14 @@ void do_cp15_mcr(uint32_t insn)
 {
     uint32_t value = reg(insn >> 12 & 15);
     switch (insn & 0xEF00EF) {
+        case 0x070005: bench_cache_op(BC_CODE | BC_ALL, 0); break;
+        case 0x070025: bench_cache_op(BC_CODE, value); break;
+        case 0x070007: bench_cache_op(BC_CODE | BC_DROP | BC_ALL, 0); break;
+        case 0x070026: bench_cache_op(BC_DROP, value); break;
+        case 0x07002A: bench_cache_op(BC_CLEAN, value); break;
+        case 0x07002E: bench_cache_op(BC_CLEAN | BC_DROP, value); break;
+    }
+    switch (insn & 0xEF00EF) {
         case 0x010000: { /* MCR p15, 0, <Rd>, c1, c0, 0: Control Register */
             uint32_t change = value ^ arm.control;
             if ((value & 0xFFFF8CF0) != 0x00050070)
@@ -105,6 +117,7 @@ void do_cp15_mcr(uint32_t insn)
             arm.fault_address = value;
             break;
         case 0x070080: /* MCR p15, 0, <Rd>, c7, c0, 4: Wait for interrupt */
+            cc_idle += (uint64_t)-(int64_t)cycle_count_delta;
             cycle_count_delta = 0;
             if (arm.interrupts == 0) {
                 arm.reg[15] -= 4;
@@ -130,7 +143,7 @@ void do_cp15_mcr(uint32_t insn)
         case 0x0F0000: /* MCR p15, 0, <Rd>, c15, c0, 0: Debug Override Register */
             #ifdef SUPPORT_LINUX
                 // Normally ignored, but somehow needed for linux to boot correctly
-                cp15_addr_cache_flush();
+                if(!bench_headless) cp15_addr_cache_flush();
             #endif
             break;
         default:

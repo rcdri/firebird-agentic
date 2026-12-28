@@ -109,6 +109,12 @@ void flash_close();
 struct emu_snapshot;
 bool flash_suspend(struct emu_snapshot *snapshot);
 bool flash_resume(const struct emu_snapshot *snapshot);
+bool flash_copy_to(const char *filename);
+bool flash_ctrl_suspend(struct emu_snapshot *snapshot);    /* the CX II's controller, at the end of the snapshot */
+bool flash_ctrl_resume(const struct emu_snapshot *snapshot);
+bool flash_ctrl_busy(void);
+double flash_idle_ms(void);                 /* since it was last told to read, write or erase */
+extern struct nand_cx2_state nand_cx2_state;
 bool flash_save_changes();
 int flash_save_as(const char *filename);
 bool flash_create_new(bool flag_large_nand, const char **preload_file, unsigned int product, unsigned int features, bool large_sdram, uint8_t **nand_data_ptr, size_t *size);

@@ -1,2 +1,3 @@
 *.o
 firebird-headless
+fbctl

@@ -8,6 +8,8 @@
 #include "keypad.h"
 #include "flash.h"
 #include "mem.h"
+#include "bench.h"
+#include "cpucost.h"
 
 // Miscellaneous hardware modules deemed too trivial to get their own files
 
@@ -130,7 +132,7 @@ uint32_t gpio_read(uint32_t addr) {
     return bad_read_word(addr);
 }
 void gpio_write(uint32_t addr, uint32_t value) {
-    int port = addr >> 6 & 3;
+    int port = addr >> 6 & 7;       /* bench: was 3, so TI-OS's writes to port 5 went to port 1 */
     uint32_t change;
     switch (addr & 0x3F) {
         /* Interrupt handling not implemented */
@@ -138,16 +140,18 @@ void gpio_write(uint32_t addr, uint32_t value) {
         case 0x08: return;
         case 0x0C: return;
         case 0x10:
-            change = (gpio.direction.b[port] ^ value) << (8*port);
+            change = port < 4 ? (gpio.direction.b[port] ^ value) << (8*port) : 0;
             gpio.direction.b[port] = value;
             if (change & 0xA)
                 touchpad_gpio_change();
+            bench_gpio_changed(); touchpad_power_changed();
             return;
         case 0x14:
-            change = (gpio.output.b[port] ^ value) << (8*port);
+            change = port < 4 ? (gpio.output.b[port] ^ value) << (8*port) : 0;
             gpio.output.b[port] = value;
             if (change & 0xA)
                 touchpad_gpio_change();
+            bench_gpio_changed(); touchpad_power_changed();
             return;
         case 0x1C: gpio.invert.b[port] = value; return;
         case 0x20: gpio.sticky.b[port] = value; return;
@@ -162,7 +166,10 @@ static timer_state timer;
 
 uint32_t timer_read(uint32_t addr) {
     struct timerpair *tp = ADDR_TO_TP(addr);
-    cycle_count_delta = 0; // Avoid slowdown by fast-forwarding through polling loops
+    if (!cc_on) {
+        cc_polls += (uint64_t)-(int64_t)cycle_count_delta;
+        cycle_count_delta = 0; // Avoid slowdown by fast-forwarding through polling loops
+    }
     switch (addr & 0x003F) {
         case 0x00: return tp->timers[0].value;
         case 0x04: return tp->timers[0].divider;
@@ -381,15 +388,20 @@ void unknown_9008_write(uint32_t addr, uint32_t value) {
 
 /* 90090000 */
 struct rtc_state rtc;
+/* Test harness: seconds of emulated time instead of the host's clock. */
+uint32_t (*rtc_time_hook)(void);
+static uint32_t rtc_now(void) { return rtc_time_hook ? rtc_time_hook() : (uint32_t)time(NULL); }
 
 void rtc_reset() {
     rtc.offset = 0;
 }
+void rtc_tick(void) { bench_rtc_tick(rtc_now() - (uint32_t)rtc.offset); }
 
 uint32_t rtc_read(uint32_t addr) {
+    uint32_t bv;
+    if (bench_rtc_read(addr & 0xFFFF, &bv)) return bv;
     switch (addr & 0xFFFF) {
-        case 0x00: return time(NULL) - rtc.offset;
-        case 0x14: return 0;
+        case 0x00: return rtc_now() - rtc.offset;
         case 0xFE0: return 0x31;
         case 0xFE4: return 0x10;
         case 0xFE8: return 0x04;
@@ -398,12 +410,9 @@ uint32_t rtc_read(uint32_t addr) {
     return bad_read_word(addr);
 }
 void rtc_write(uint32_t addr, uint32_t value) {
+    if (bench_rtc_write(addr & 0xFFFF, value)) return;
     switch (addr & 0xFFFF) {
-        case 0x04: return;
-        case 0x08: rtc.offset = time(NULL) - value; return;
-        case 0x0C: return;
-        case 0x10: return;
-        case 0x1C: return;
+        case 0x08: rtc.offset = rtc_now() - value; return;
     }
     bad_write_word(addr, value);
 }
@@ -550,12 +559,15 @@ void timer_cx_int_check(int which) {
             | (timer_cx.timer[which][1].interrupt & timer_cx.timer[which][1].control >> 5));
 }
 uint32_t timer_cx_read(uint32_t addr) {
-    cycle_count_delta += 1000; // avoid slowdown with polling loops
+    if (!cc_on) {
+        cycle_count_delta += 1000; // avoid slowdown with polling loops
+        cc_polls += 1000;
+    }
     int which = (addr >> 16) % 5;
     struct cx_timer *t = &timer_cx.timer[which][addr >> 5 & 1];
     switch (addr & 0xFFFF) {
         case 0x0000: case 0x0020: return t->load;
-        case 0x0004: case 0x0024: return t->value;
+        case 0x0004: case 0x0024: if (cc_on) cc_polled(addr, t->value); return t->value;
         case 0x0008: case 0x0028: return t->control;
         case 0x0010: case 0x0030: return t->interrupt;
         case 0x0014: case 0x0034: return t->interrupt & t->control >> 5;
@@ -630,6 +642,7 @@ static void timer_cx_event(int index) {
     // fast timer not implemented here...
     timer_cx_advance(1);
     timer_cx_advance(2);
+    bench_tick_32k();
 }
 void timer_cx_reset() {
     memset(timer_cx.timer, 0, sizeof(timer_cx.timer));
@@ -882,14 +895,12 @@ void adc_write_word(uint32_t addr, uint32_t value) {
 // Not really implemented
 uint32_t adc_cx2_read_word(uint32_t addr)
 {
-    (void) addr;
-    return 0x6969;
+    uint32_t v = bench_adc_read(addr);
+    return v;
 }
 
 void adc_cx2_write_word(uint32_t addr, uint32_t value)
 {
-    (void) addr;
-    (void) value;
     // It expects an IRQ on writing something
     int_set(INT_ADC, 1);
 }

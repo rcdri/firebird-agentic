@@ -8,12 +8,14 @@
 #define TRANS_JUMP_TABLE 0x08
 #define TRANS_START_PTR 0x10
 #define TRANS_END_PTR 0x18
+#define TRANS_START_VA 0x20
 
 #define RAM_FLAGS (65*1024*1024) // = MEM_MAXSIZE
 #define RF_READ_BREAKPOINT   1
 #define RF_WRITE_BREAKPOINT  2
 #define RF_EXEC_BREAKPOINT   4
 #define RF_EXEC_DEBUG_NEXT   8
+#define RF_CODE_EXECUTED     16
 #define RF_CODE_TRANSLATED   32
 #define RF_CODE_NO_TRANSLATE 64
 #define RF_READ_ONLY         128
@@ -21,7 +23,7 @@
 #define RFS_TRANSLATION_INDEX 9
 
 #define DO_READ_ACTION (RF_READ_BREAKPOINT)
-#define DO_WRITE_ACTION (RF_WRITE_BREAKPOINT | RF_CODE_TRANSLATED | RF_CODE_NO_TRANSLATE)
+#define DO_WRITE_ACTION (RF_WRITE_BREAKPOINT | RF_CODE_EXECUTED | RF_CODE_TRANSLATED | RF_CODE_NO_TRANSLATE)
 
 translation_enter: .global translation_enter
     push    %rbp
@@ -66,10 +68,33 @@ addr_ok:
     mov     %rax, (%r8)
 
     shr     $RFS_TRANSLATION_INDEX, %rdx
-    shl     $5, %rdx
+    shl     $6, %rdx
     lea     translation_table(%rip), %r8
     add     %r8, %rdx
 
+    // translated for this address? (else back to cpu_arm_loop, which does it again)
+    mov     %rax, %rcx
+    sub     TRANS_START_PTR(%rdx), %rcx
+    mov     ARM_PC(%rbx), %r9d
+    sub     %ecx, %r9d
+    cmp     %r9d, TRANS_START_VA(%rdx)
+    jne     return
+
+    // cpucost.c counts the cycles
+    cmpb    $0, cc_on(%rip)
+    je      simple_cycles
+    push    %rax
+    push    %rdx
+    sub     $8, %rsp // (call pushes 8 itself)
+    mov     %rax, %rdi
+    mov     %rdx, %rsi
+    call    cc_enter
+    add     $8, %rsp
+    pop     %rdx
+    pop     %rax
+    jmp     cycles_added
+
+simple_cycles:
     // Add one cycle for each instruction from this point to the end
     mov     TRANS_END_PTR(%rdx), %rcx
     sub     %rax, %rcx
@@ -77,6 +102,7 @@ addr_ok:
     lea     cycle_count_delta(%rip), %r8
     add     %ecx, (%r8)
 
+cycles_added:
     mov     %rax, %rcx
     sub     TRANS_START_PTR(%rdx), %rcx
     mov     TRANS_JUMP_TABLE(%rdx), %rdx
@@ -203,7 +229,44 @@ ror_carry_mult_32:
     sets    ARM_FLAG_C(%rbx)
     ret
 
+// The data cache of cpucost.c: is %edi in the line that was used last in its set?
+.macro DATA_CACHE write
+    cmpb    $0, cc_on(%rip)
+    je      2f
+    mov     %edi, %eax
+    shr     $5, %eax
+    mov     %eax, %r8d
+    and     cc_dmask(%rip), %r8d
+    lea     cc_dmru(%rip), %r9
+    cmp     %eax, (%r9, %r8, 4)
+    jne     1f
+  .if \write
+    lea     cc_dmru_dirty(%rip), %r9
+    movb    $1, (%r9, %r8)
+  .endif
+    jmp     2f
+1:  mov     $\write, %eax
+    call    data_cache_asm
+2:
+.endm
+
+data_cache_asm:
+    push    %rdx
+    push    %rcx
+    push    %rdi
+    push    %rsi
+    sub     $8, %rsp
+    mov     %eax, %esi
+    call    cc_data
+    add     $8, %rsp
+    pop     %rsi
+    pop     %rdi
+    pop     %rcx
+    pop     %rdx
+    ret
+
 read_word_asm: .global read_word_asm
+    DATA_CACHE 0
     mov     %rdi, %rax
     shr     $10, %rax
     shl     $1, %rax
@@ -211,7 +274,16 @@ read_word_asm: .global read_word_asm
     mov     (%r8, %rax, 8), %rax
     test    $3, %rax
     jnz     rwa_miss
-    movl    (%rax, %rdi), %eax
+    add     %rdi, %rax
+    mov     %rax, %r8
+    and     $-4, %r8
+    testb   $DO_READ_ACTION, RAM_FLAGS(%r8)
+    jnz     rwa_action
+    movl    (%rax), %eax
+    ret
+rwa_action:
+    call    read_action_asm
+    movl    (%rax), %eax
     ret
 rwa_miss:
     push    %rdx
@@ -222,6 +294,7 @@ rwa_miss:
     ret
 
 write_word_asm: .global write_word_asm
+    DATA_CACHE 1
     mov     %rdi, %rax
     shr     $10, %rax
     shl     $1, %rax
@@ -231,7 +304,10 @@ write_word_asm: .global write_word_asm
     test    $3, %rax
     jnz     wwa_miss
     movl    %esi, (%rax, %rdi)
-    testq   $DO_WRITE_ACTION, RAM_FLAGS(%rax, %rdi)
+    add     %rdi, %rax
+    mov     %rax, %r8
+    and     $-4, %r8                      // the flags of the word this is in
+    testl   $DO_WRITE_ACTION, RAM_FLAGS(%r8)
     jnz     write_action_asm
     ret
 wwa_miss:
@@ -243,6 +319,7 @@ wwa_miss:
     ret
 
 read_half_asm: .global read_half_asm
+    DATA_CACHE 0
     and     $-2, %rdi
     mov     %rdi, %rax
     shr     $10, %rax
@@ -251,7 +328,16 @@ read_half_asm: .global read_half_asm
     mov     (%r8, %rax, 8), %rax
     test    $3, %rax
     jnz     rha_miss
-    movzwl  (%rax, %rdi), %eax
+    add     %rdi, %rax
+    mov     %rax, %r8
+    and     $-4, %r8
+    testb   $DO_READ_ACTION, RAM_FLAGS(%r8)
+    jnz     rha_action
+    movzwl  (%rax), %eax
+    ret
+rha_action:
+    call    read_action_asm
+    movzwl  (%rax), %eax
     ret
 rha_miss:
     push    %rdx
@@ -262,6 +348,7 @@ rha_miss:
     ret
 
 write_half_asm: .global write_half_asm
+    DATA_CACHE 1
     and     $-2, %rdi
     mov     %rdi, %rax
     shr     $10, %rax
@@ -272,7 +359,10 @@ write_half_asm: .global write_half_asm
     test    $3, %rax
     jnz     wha_miss
     movw    %si, (%rax, %rdi)
-    testq   $DO_WRITE_ACTION, RAM_FLAGS(%rax, %rdi)
+    add     %rdi, %rax
+    mov     %rax, %r8
+    and     $-4, %r8                      // the flags of the word this is in
+    testl   $DO_WRITE_ACTION, RAM_FLAGS(%r8)
     jnz     write_action_asm
     ret
 wha_miss:
@@ -284,6 +374,7 @@ wha_miss:
     ret
 
 read_byte_asm: .global read_byte_asm
+    DATA_CACHE 0
     mov     %rdi, %rax
     shr     $10, %rax
     shl     $1, %rax
@@ -291,7 +382,16 @@ read_byte_asm: .global read_byte_asm
     mov     (%r8, %rax, 8), %rax
     test    $3, %rax
     jnz     rba_miss
-    movzb   (%rax, %rdi), %rax
+    add     %rdi, %rax
+    mov     %rax, %r8
+    and     $-4, %r8
+    testb   $DO_READ_ACTION, RAM_FLAGS(%r8)
+    jnz     rba_action
+    movzb   (%rax), %rax
+    ret
+rba_action:
+    call    read_action_asm
+    movzb   (%rax), %rax
     ret
 rba_miss:
     push    %rdx
@@ -302,6 +402,7 @@ rba_miss:
     ret
 
 write_byte_asm: .global write_byte_asm
+    DATA_CACHE 1
     mov     %rdi, %rax
     shr     $10, %rax
     shl     $1, %rax
@@ -313,7 +414,10 @@ write_byte_asm: .global write_byte_asm
     xchg    %rsi, %rdx // Can't use %rsi directly
     movb    %dl, (%rax, %rdi)
     xchg    %rsi, %rdx
-    testq   $DO_WRITE_ACTION, RAM_FLAGS(%rax, %rdi)
+    add     %rdi, %rax
+    mov     %rax, %r8
+    and     $-4, %r8                      // the flags of the word this is in
+    testl   $DO_WRITE_ACTION, RAM_FLAGS(%r8)
     jnz     write_action_asm
     ret
 wba_miss:
@@ -324,11 +428,30 @@ wba_miss:
     pop     %rdx
     ret
 
+// %rax: the host address written to
 write_action_asm:
-    add     %rax, %rdi
+    mov     %rax, %rdi
     push    %rdx
     push    %rcx
     call    write_action
+    pop     %rcx
+    pop     %rdx
+    ret
+
+// %rax: the host address about to be read; keeps it
+read_action_asm:
+    push    %rdx
+    push    %rcx
+    push    %rax
+    mov     %rax, %rdi
+    mov     %rsp, %rcx
+    and     $-16, %rsp
+    push    %rcx
+    push    %rcx
+    call    read_action
+    pop     %rcx
+    mov     (%rsp), %rsp
+    pop     %rax
     pop     %rcx
     pop     %rdx
     ret

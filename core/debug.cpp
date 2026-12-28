@@ -20,6 +20,7 @@
 
 #include "armsnippets.h"
 #include "debug.h"
+#include "bench.h"
 #include "interrupt.h"
 #include "emu.h"
 #include "cpu.h"
@@ -793,6 +794,9 @@ bool in_debugger = false;
 void debugger(enum DBG_REASON reason, uint32_t addr) {
     /* Avoid debugging the debugger. */
     if (in_debugger)
+        return;
+
+    if (bench_debugger(reason, addr))
         return;
 
     gui_debugger_entered_or_left(in_debugger = true);

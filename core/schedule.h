@@ -38,6 +38,7 @@ typedef struct sched_state {
 } sched_state;
 
 extern sched_state sched;
+extern uint32_t sched_resumed_at;       /* CPU ticks into the second at which a loaded snapshot goes on */
 
 void sched_reset(void);
 typedef struct emu_snapshot emu_snapshot;

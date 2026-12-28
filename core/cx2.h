@@ -34,6 +34,7 @@ typedef struct cx2_lcd_spi_state {
 	bool busy;
 } cx2_lcd_spi_state;
 
+extern uint32_t cx2_lcd_id;     /* the three bytes by which TI-OS knows the display: --display */
 uint32_t cx2_lcd_spi_read(uint32_t addr);
 void cx2_lcd_spi_write(uint32_t addr, uint32_t value);
 

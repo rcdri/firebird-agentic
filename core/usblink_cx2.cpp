@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include <sys/time.h>
 
@@ -12,9 +13,11 @@
 #endif
 
 #include "emu.h"
+#include "misc.h"
 #include "usblink.h"
 #include "usblink_cx2.h"
 #include "usb_cx2.h"
+#include "bench.h"
 
 // #define DEBUG
 
@@ -82,6 +85,26 @@ struct NNSEMessage_TimeResp {
 
 struct usblink_cx2_state usblink_cx2_state;
 
+/* the last packets both ways, for "usb stuck" */
+extern long long fb_now_us(void);
+struct LinkNote { double ms; bool out; uint8_t service, reqAck; uint16_t length, seqno; };
+static LinkNote notes[24];
+static unsigned nnotes;
+static void note(bool out, const NNSEMessage *m)
+{
+    notes[nnotes++ % 24] = {fb_now_us() / 1000.0, out, m->service, m->reqAck, ntohs(m->length), ntohs(m->seqno)};
+}
+unsigned usblink_cx2_packets() { return nnotes; }
+void usblink_cx2_print_last()
+{
+    for(unsigned i = nnotes > 24 ? nnotes - 24 : 0; i < nnotes; ++i)
+    {
+        const LinkNote &n = notes[i % 24];
+        printf("[usb link: %10.3f ms %s service %02x%s seq %u, %u bytes]\n", n.ms, n.out ? "to the calculator  " : "from the calculator", n.service & 0x7f,
+               n.service & AckFlag ? " ack" : n.reqAck & 8 ? " again" : "", n.seqno, n.length);
+    }
+}
+
 #ifdef DEBUG
 static void dumpPacket(const NNSEMessage *message)
 {
@@ -143,7 +166,21 @@ static bool writePacket(NNSEMessage *message)
     dumpPacket(message);
 #endif
 
+    note(true, message);
     return usb_cx2_packet_to_calc(1, reinterpret_cast<uint8_t*>(message), length);
+}
+
+/* A stream packet nobody has acknowledged yet. TI's software sends it again after a while, so must we. */
+static struct { bool on; uint16_t seqno; int tries; long long at; std::vector<uint8_t> data; } waiting;
+void usblink_cx2_tick()
+{
+    if(!waiting.on || fb_now_us() - waiting.at < 3000000 || waiting.tries >= 5) return;
+    waiting.at = fb_now_us();
+    ++waiting.tries;
+    printf("[usb link: no answer to packet %u, sending it again]\n", waiting.seqno);
+    NNSEMessage *m = reinterpret_cast<NNSEMessage*>(waiting.data.data());
+    m->reqAck = 9;
+    writePacket(m);
 }
 
 static uint16_t nextSeqno()
@@ -193,9 +230,10 @@ static void handlePacket(const NNSEMessage *message, const uint8_t **streamdata 
         printf("Got ack for %02x\n", ntohs(message->seqno));
 #endif
 
-        if((message->service & (~AckFlag)) == StreamService)
+        if((message->service & (~AckFlag)) == StreamService && waiting.on && waiting.seqno == ntohs(message->seqno))
         {
-            // Tell usblink that an ack arrived
+            // Tell usblink that an ack arrived (a second one for a packet sent twice says nothing new)
+            waiting.on = false;
             usblink_received_packet(nullptr, 0);
         }
         return;
@@ -271,6 +309,8 @@ static void handlePacket(const NNSEMessage *message, const uint8_t **streamdata 
 
         struct timeval val;
         gettimeofday(&val, nullptr);
+        if(rtc_time_hook) // bench: the computer's clock is two seconds ahead of the calculator's
+            val.tv_sec = rtc_time_hook() + 2;
 
         NNSEMessage_TimeResp resp{};
         resp.hdr.service = message->service;
@@ -343,6 +383,11 @@ bool usblink_cx2_send_navnet(const uint8_t *data, uint16_t size)
     memcpy(msg->data, data, size);
 
     bool ret = writePacket(msg);
+    waiting.on = ret;
+    waiting.seqno = ntohs(msg->seqno);
+    waiting.tries = 0;
+    waiting.at = fb_now_us();
+    waiting.data.assign(reinterpret_cast<uint8_t*>(msg), reinterpret_cast<uint8_t*>(msg) + len);
 
     free(msg);
 
@@ -372,6 +417,7 @@ bool usblink_cx2_handle_packet(const uint8_t *data, uint16_t size)
 
     if(compute_checksum(reinterpret_cast<const uint8_t*>(message), completeLength) != 0xFFFF)
         return false;
+    note(false, message);
 
     const uint8_t *streamdata = nullptr;
     int streamsize = 0;
@@ -385,6 +431,7 @@ bool usblink_cx2_handle_packet(const uint8_t *data, uint16_t size)
 
 void usblink_cx2_reset()
 {
+    waiting.on = false;
     usblink_cx2_state.seqno = 0;
     usblink_cx2_state.handshake_complete = false;
 }
