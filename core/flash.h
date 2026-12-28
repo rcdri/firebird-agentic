@@ -79,6 +79,7 @@ struct nand_spi {
 
 void flash_spi_reset();
 uint32_t spinand_cx2_read_word(uint32_t addr);
+bool spinand_cx2_dma_ready(uint32_t bytes);
 uint8_t spinand_cx2_read_byte(uint32_t addr);
 void spinand_cx2_write_word(uint32_t addr, uint32_t value);
 void spinand_cx2_write_byte(uint32_t addr, uint8_t value);

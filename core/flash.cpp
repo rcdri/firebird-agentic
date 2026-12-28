@@ -1173,6 +1173,7 @@ enum class FlashSPICmd : uint8_t {
     PROGRAM_LOAD_RANDOM_DATA_x4 = 0x34,
     WRITE_DISABLE       = 0x04,
     WRITE_ENABLE        = 0x06,
+    READ_ID             = 0x9F,
 };
 
 struct flash_param_page_struct {
@@ -1310,6 +1311,10 @@ static uint8_t flash_spi_transceive(uint8_t data = 0x00)
         case FlashSPICmd::PROGRAM_LOAD_RANDOM_DATA_x4:
             nand.spi.address_cycles_total = 2;
             break;
+        case FlashSPICmd::READ_ID:                          // no address, one dummy cycle
+            nand.spi.dummy_cycles_remaining = 1;
+            nand.state = SPI_DUMMY;
+            return ret;
         case FlashSPICmd::WRITE_DISABLE:
             nand.nand_writable = false;
             break;
@@ -1432,6 +1437,9 @@ static uint8_t flash_spi_transceive(uint8_t data = 0x00)
                     warn("Read past end of page\n");
             }
             break;
+        case FlashSPICmd::READ_ID:                          // MT29F1G01AAADD
+            ret = nand.spi.address == 0 ? 0x2C : nand.spi.address == 1 ? 0x12 : 0;
+            break;
         case FlashSPICmd::SET_FEATURES:
             if(nand.spi.address == 0xb0 && data == 0x0)
                 nand.spi.param_page_active = false;
@@ -1523,8 +1531,9 @@ uint32_t spinand_cx2_read_word(uint32_t addr)
     {   // Data available, FIFO not full: 32 words at a time, as the bus delivers or takes them
         uint32_t todo = nand_cx2_state.len_cur, done = nand_cx2_state.len - todo;
         uint64_t now = flash_now(), t = now - flash_xfer_at;
-        bool got = t >= (uint64_t)(done + std::min(todo, 128u)) * flash_xfer_ns, room = t >= (uint64_t)done * flash_xfer_ns;
-        return got | room << 1;
+        bool reads = !(nand_cx2_state.cmd & 0x2);
+        bool got = reads && todo && t >= (uint64_t)(done + std::min(todo, 128u)) * flash_xfer_ns, room = reads || t >= (uint64_t)done * flash_xfer_ns;
+        return room | got << 1;                             // FTSPI020: bit 0 there is room for data, bit 1 there is some. None: programs take the controller for busy otherwise
     }
     case 0x020: // REG_ICR: Interrupt control
         return nand_cx2_state.icr;
@@ -1702,6 +1711,15 @@ void spinand_cx2_write_word(uint32_t addr, uint32_t value)
     }
 
     return bad_write_word(addr, value);
+}
+
+/* The DMA takes what a read command delivers: have this many bytes arrived by now? */
+bool spinand_cx2_dma_ready(uint32_t bytes)
+{
+    if((nand_cx2_state.cmd & 0x2) || !(nand_cx2_state.icr & 1) || nand_cx2_state.len_cur < bytes)
+        return false;
+    uint32_t done = nand_cx2_state.len - nand_cx2_state.len_cur;
+    return flash_now() - flash_xfer_at >= (uint64_t)(done + bytes) * flash_xfer_ns;
 }
 
 void spinand_cx2_write_byte(uint32_t addr, uint8_t value)

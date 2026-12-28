@@ -19,6 +19,7 @@ Emulated time only passes inside `wait`, `key`, `put`..., so a run repeats exact
 ## What it adds to Firebird
 
 * **The speed of a real CX II-T** (`real=True`): processor cycles, caches, memory and flash chip, measured on one.
+* **Programs that read the flash chip themselves**, past TI-OS (nMedia does): the controller's status bits, the chip's ID, and DMA channels 1 to 3.
 * **Cache mistakes are reported**: code that runs on the emulator but would crash a calculator, because it
   was written to memory and the caches were not cleaned.
 * **Crash notes**: what crashed, where, in which task, with the registers.

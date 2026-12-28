@@ -2,6 +2,7 @@
 
 #include "mem.h"
 #include "cx2.h"
+#include "flash.h"
 #include "misc.h"
 #include "schedule.h"
 #include "interrupt.h"
@@ -246,6 +247,53 @@ void dma_cx2_reset()
 	memset(&dma, 0, sizeof(dma));
 }
 
+/* Channels 1 to 3: nothing of TI-OS's uses them, programs may borrow one. From memory to memory, or from the flash controller's FIFO. Not in
+ * snapshots: such a transfer takes a fraction of a millisecond. */
+static struct { uint32_t control, config, src, dest, next, len; } dma_more[4];
+static uint32_t dma_tc, dma_err;
+static void dma_more_go(void)                               /* what is done by now */
+{
+	for(unsigned i = 1; i < 4; ++i)
+	{
+		auto &c = dma_more[i];
+		if(!(dma.csr & 1) || !(c.control & 1))
+			continue;
+		if(c.control & (1 << 15)) // Abort
+		{
+			c.control &= ~0x8001u;
+			continue;
+		}
+		uint32_t width = c.control >> 11 & 7, bytes = c.len << width, from = c.control >> 5 & 3, to = c.control >> 3 & 3;
+		uint8_t *dst = bytes ? (uint8_t *)phys_mem_ptr(c.dest, bytes) : nullptr;
+		const uint8_t *src = from == 0 && bytes ? (const uint8_t *)phys_mem_ptr(c.src, bytes) : nullptr;
+		bool fifo = from == 2 && c.src == 0xB8000100u && width == 2;
+		if(!dst || to != 0 || width > 2 || (c.control >> 8 & 7) != width || !(src || fifo))
+		{
+			dma_err |= 1u << i;
+			c.control &= ~1u;
+			continue;
+		}
+		if(fifo)
+		{
+			if(!spinand_cx2_dma_ready(bytes))
+				continue;
+			for(uint32_t k = 0; k < bytes; k += 4)
+			{
+				uint32_t w = spinand_cx2_read_word(0xB8000100u);
+				memcpy(dst + k, &w, 4);
+			}
+		}
+		else
+			memmove(dst, src, bytes);
+		c.src += from == 0 ? bytes : 0;
+		c.dest += bytes;
+		c.len = 0;
+		c.control &= ~1u;
+		dma_tc |= 1u << i;
+	}
+}
+static uint32_t dma_running(void) { uint32_t r = 0; for(unsigned i = 1; i < 4; ++i) r |= (dma_more[i].control & 1) << i; return r; }
+
 enum class DMAMemDir {
 	INC=0,
 	DEC=1,
@@ -304,10 +352,32 @@ static void dma_cx2_update()
 
 uint32_t dma_cx2_read_word(uint32_t addr)
 {
-	switch (addr & 0x3FFFFFF) {
+	uint32_t reg = addr & 0x3FFFFFF;
+	dma_more_go();
+	if(reg >= 0x120 && reg < 0x180 && (reg & 0x1F) < 0x18)
+	{
+		auto &c = dma_more[(reg - 0x100) >> 5];
+		switch(reg & 0x1F)
+		{
+			case 0x00: return c.control;
+			case 0x04: return c.config | (c.control & 1) << 8;
+			case 0x08: return c.src;
+			case 0x0C: return c.dest;
+			case 0x10: return c.next;
+			case 0x14: return c.len;
+		}
+	}
+	switch (reg) {
+		case 0x000: return 0;
+		case 0x004: return 0;
 		case 0x00C: return 0;
-		case 0x01C: return 0;
+		case 0x014: return dma_tc;
+		case 0x018: return dma_err;
+		case 0x01C: return dma_running();
+		case 0x020: return dma_running();
 		case 0x024: return dma.csr;
+		case 0x030: return 0x00011300;                  // an FTDMAC020
+		case 0x034: return 0x00004200;                  // four channels, one bus
 		case 0x100: return dma.channels[0].control;
 		case 0x104: return dma.channels[0].config;
 	}
@@ -316,7 +386,23 @@ uint32_t dma_cx2_read_word(uint32_t addr)
 
 void dma_cx2_write_word(uint32_t addr, uint32_t value)
 {
-	switch (addr & 0x3FFFFFF) {
+	uint32_t reg = addr & 0x3FFFFFF;
+	if(reg >= 0x120 && reg < 0x180 && (reg & 0x1F) < 0x18)
+	{
+		auto &c = dma_more[(reg - 0x100) >> 5];
+		switch(reg & 0x1F)
+		{
+			case 0x00: c.control = value; dma_more_go(); return;
+			case 0x04: c.config = value; return;
+			case 0x08: c.src = value; return;
+			case 0x0C: c.dest = value; return;
+			case 0x10: c.next = value; return;
+			case 0x14: c.len = value & 0x003fffff; return;
+		}
+	}
+	switch (reg) {
+		case 0x008: dma_tc &= ~value; return;
+		case 0x010: dma_err &= ~value; return;
 		case 0x024: dma.csr = value; return;
 		case 0x100:
 			dma.channels[0].control = value;
