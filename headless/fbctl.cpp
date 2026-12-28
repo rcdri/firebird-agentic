@@ -616,7 +616,7 @@ int main(int argc, char *argv[]) {
         else if (o == "--park") {                                 /* --park MS,KEEP,PREFIX */
             const char *c1 = strchr(v, ','), *c2 = c1 ? strchr(c1 + 1, ',') : nullptr;
             if (!c2) { fprintf(stderr, "--park MS,KEEP,PREFIX\n"); return 1; }
-            park_every = park_next = atoi(v); park_keep = atoi(c1 + 1); park_prefix = c2 + 1; harness = getppid(); ++i;
+            park_every = atoi(v); /* the first one at once */ park_keep = atoi(c1 + 1); park_prefix = c2 + 1; harness = getppid(); ++i;
         }
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 1; }
     }

@@ -26,7 +26,8 @@ Emulated time only passes inside `wait`, `key`, `put`..., so a run repeats exact
   computer that uses the calculator as a USB drive or over MTP (`mtp.py`).
 * **Both touchpads** of the CX II, with fingers that move at a given pace.
 * **Sleep and battery**, the clock included.
-* **Going back**: `--park` keeps copies of the running emulator, so that the seconds before a crash can be run again.
+* **Going back**: with `Emu(park=5)` copies of the running emulator are kept, so that the seconds before a crash can be run again.
+  After a crash it does that by itself and writes down the last 100000 instructions that led there (`e.way_in`, `e.way_in_file`).
 * **A look inside**: tasks, heap, tracepoints, watched memory, a profiler.
 * Fixes in the core: more instructions translated on x86_64, pre-indexed loads and stores, GPIO ports 4 and up.
 
@@ -61,4 +62,4 @@ python3 newcalc.py calc/ndless_inst.snap     # a new calculator with Ndless on i
 python3 selftest.py                          # half a minute: does everything work?
 ```
 
-`cachetest` and `cputest` are the self-test's programs for the calculator. `run_emu.sh` runs a file of commands without Python.
+`cachetest`, `cputest` and `crashtest` are the self-test's programs for the calculator. `run_emu.sh` runs a file of commands without Python.

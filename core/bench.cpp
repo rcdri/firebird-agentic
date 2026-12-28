@@ -37,6 +37,7 @@
 #include "misc.h"
 #include "cx2.h"
 #include "debug.h"
+#include "disasm.h"
 #include "interrupt.h"
 #include "schedule.h"
 #include "keypad.h"
@@ -939,6 +940,112 @@ static void print_cpu(void)
     printf("\n");
 }
 
+/* "insns": the last instructions with the registers they found, in a ring. Written at the first crash or restart. */
+bool bench_insns_on;
+struct Insn { uint32_t pc, insn, r[15], cpsr, task; };
+static std::vector<Insn> insns;
+static size_t insns_at;                             /* how many there have been */
+static std::string insns_file;
+static bool insns_quit;
+static uint32_t *insns_task;
+void bench_insn(uint32_t pc, uint32_t insn)
+{
+    Insn &i = insns[insns_at++ % insns.size()];
+    i.pc = pc; i.insn = insn;
+    memcpy(i.r, arm.reg, sizeof i.r);
+    i.cpsr = get_cpsr();
+    i.task = insns_task ? *insns_task : 0;
+}
+static void insns_start(size_t n, const char *file, bool quit)
+{
+    insns.assign(n, Insn{});
+    insns_at = 0; insns_file = file; insns_quit = quit;
+    insns_task = bench_current_thread_ptr ? vm(bench_current_thread_ptr) : nullptr;
+#ifndef __x86_64__
+    do_translate = false;                           /* only translate_x86_64.c calls bench_insn */
+#endif
+    bench_insns_on = n != 0;
+    translate_again();
+}
+/* One line each: address, code, what it is, and the registers it changed */
+static std::string insns_line(size_t k, bool last)
+{
+    const Insn &i = insns[k % insns.size()];
+    const bool thumb = i.cpsr & 0x20;
+    char text[300], s[80];
+    snprintf(text, sizeof text, "%08x: %08x\t?", i.pc, i.insn);
+    if (uint32_t *w = vm(i.pc & ~3u)) {
+        const uint32_t now = !thumb ? *w : i.pc & 2 ? *w >> 16 : *w & 0xFFFF;
+        disasm_to = text;
+        if (now == i.insn) { if (thumb) disasm_thumb_insn(i.pc); else disasm_arm_insn(i.pc); }
+        disasm_to = nullptr;
+    }
+    std::string l = text;
+    const uint32_t *after = last ? arm.reg : insns[(k + 1) % insns.size()].r;
+    bool first = true;
+    for (int r = 0; r < 15; ++r)
+        if (last || after[r] != i.r[r]) {
+            snprintf(s, sizeof s, "%s%s=%x", first ? "\t; " : " ", reg_name[r], last ? i.r[r] : after[r]);
+            l += s; first = false;
+        }
+    return l;
+}
+/* The end of them, with loops told once */
+static void insns_print_end(size_t from)
+{
+    struct Part { size_t k, n, times; };            /* N instructions from K on, and that many rounds of the same before */
+    std::vector<Part> parts;
+    auto pc = [](size_t k) { return insns[k % insns.size()].pc; };
+    size_t end = insns_at, lines = 0;
+    while (end > from && lines < 30) {
+        size_t len = 0, times = 0;
+        for (size_t p = 1; p <= 24 && !len; ++p) {
+            size_t same = 0;
+            while (end - from > p + same && pc(end - 1 - same) == pc(end - 1 - same - p)) ++same;
+            if (same >= 2 * p) { len = p; times = same / p; }
+        }
+        if (!len) { len = 1; times = 0; }
+        parts.push_back({end - len, len, times});
+        end -= len * (times + 1);
+        lines += len;
+    }
+    for (size_t j = parts.size(); j-- > 0;) {
+        if (parts[j].times) printf("   -- %zu times the same %zu, and then:\n", parts[j].times, parts[j].n);
+        for (size_t k = parts[j].k; k < parts[j].k + parts[j].n; ++k) printf("%s\n", insns_line(k, k + 1 == insns_at).c_str());
+        if (parts[j].times) printf("   -- on from there:\n");
+    }
+}
+static void insns_write(const char *why)
+{
+    if (!bench_insns_on) return;
+    bench_insns_on = false;
+    translate_again();
+    const size_t n = std::min(insns_at, insns.size()), from = insns_at - n;
+    FILE *f = insns_file.empty() ? nullptr : fopen(insns_file.c_str(), "w");
+    if (!insns_file.empty() && !f) perror(insns_file.c_str());
+    printf("[insns: the last %zu instructions before: %s%s%s]\n", n, why, f ? ", in " : "", f ? insns_file.c_str() : "");
+    uint32_t task = 1, mode = 0;
+    for (size_t k = from; f && k < insns_at; ++k) {
+        const Insn &i = insns[k % insns.size()];
+        std::string l;
+        if (i.task != task || (i.cpsr & 0x1F) != mode) {
+            uint8_t *t = i.task ? (uint8_t *)vm(i.task + 16, 8) : nullptr;
+            const uint32_t m = i.cpsr & 0x1F;
+            l = std::string("-- task ") + (t ? std::string((char *)t, strnlen((char *)t, 8)) : std::string("none")) +
+                (m == 0x12 ? ", interrupt" : m == 0x11 ? ", fast interrupt" : m == 0x17 ? ", abort" : m == 0x1B ? ", undefined" : "") + "\n";
+            task = i.task; mode = m;
+        }
+        l += insns_line(k, k + 1 == insns_at) + "\n";
+        fputs(l.c_str(), f);
+    }
+    if (f) fclose(f);
+    insns_print_end(from);
+    printf("[insns end]\n");
+    if (insns_quit) { printf("[quit at the crash]\n"); fflush(stdout); _exit(0); }
+    std::vector<Insn>().swap(insns);
+    fflush(stdout);
+}
+
 void bench_exception(int type, uint32_t addr, uint32_t status)
 {
     static const char *const names[] = {"reset", "undefined instruction", "swi", "prefetch abort", "data abort"};
@@ -947,12 +1054,14 @@ void bench_exception(int type, uint32_t addr, uint32_t status)
     printf("[CRASH %u %.3f ms: %s at pc %08x, address %08x status %02x, task %s]\n", crash_count, now_ms(),
            type < 5 ? names[type] : "?", arm.reg[15], addr, status, task_name().c_str());
     print_cpu();
+    insns_write("the crash");
     fflush(stdout);
 }
 void bench_reset(const char *why)
 {
     printf("[RESET %.3f ms: %s, task %s]\n", now_ms(), why, task_name().c_str());
     print_cpu();
+    insns_write("the restart");
     fflush(stdout);
 }
 
@@ -1330,7 +1439,7 @@ bool bench_command(const char *line)
         sscanf(line, "%*s %*s %*s %*s %x", &mem);
         if (tps.count(at) && tps[at].stay && !bench_traces_stay) return true;
         tps[at] = Tp{n >= 3 ? b : a, cmd == "tpq", 0, 0, 0, !strcmp(d, "bt") ? -24 : d[0] ? atoi(d) : 0, mem, bench_traces_stay};
-        flush_translations();
+        translate_again();
         RAM_FLAGS(p) |= RF_EXEC_BREAKPOINT;
         return true;
     }
@@ -1434,6 +1543,13 @@ bool bench_command(const char *line)
     if (cmd == "power") {                    /* awake or asleep, and what may wake it */
         printf("[power %s wakes %08x last %08x alarm %u in %d s, slept at %.0f ms, the flash chip idle for %.1f ms then]\n", cpu_events & EVENT_SLEEP ? "asleep" : "awake",
                bench_wake_mask, bench_wake_reason, W.mask & 1, (int)(W.match - W.last), slept_at, flash_idle_then);
+        return true;
+    }
+    if (cmd == "insns") {                    /* insns N [FILE [quit]]: keep the last N until the first crash; insns now: write them; insns 0 */
+        char q[8] = "";
+        sscanf(line, "%*s %*s %*s %7s", q);
+        if (!strcmp(a, "now")) insns_write("this moment");
+        else insns_start(std::min<size_t>(strtoul(a, nullptr, 10), 20000000), n >= 3 ? b : "", !strcmp(q, "quit"));
         return true;
     }
     if (cmd == "crashes") { printf("[crashes %u]\n", crash_count); return true; }

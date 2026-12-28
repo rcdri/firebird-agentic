@@ -144,6 +144,8 @@ void cpu_arm_loop()
 #endif
 
         run_instruction:
+        if(bench_insns_on)
+            bench_insn(arm.reg[15], p->raw);
         if(cc_on)
             cc_run(arm.reg[15], 4, cc_insn(p->raw));
         else

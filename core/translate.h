@@ -23,12 +23,21 @@ struct translation {
 #endif
 } __attribute__((packed));
 extern struct translation translation_table[] __asm__("translation_table");
+#ifdef __x86_64__
+#define INSN_BUFFER_SIZE 0x2000000       /* room for "insns", so that jtbl_buffer is full first with it too */
+#else
 #define INSN_BUFFER_SIZE 0x1000000
+#endif
 
 bool translate_init();
 void translate_deinit();
 void translate(uint32_t start_pc, uint32_t *insnp);
 void flush_translations();
+#if defined(__x86_64__) && !defined(NO_TRANSLATION)
+void translate_again(void);
+#else
+#define translate_again flush_translations
+#endif
 /* Is what is translated at INSNP good for this address? */
 bool translation_fits(uint32_t pc, const uint32_t *insnp);
 void invalidate_translation(int index);

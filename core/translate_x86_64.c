@@ -373,6 +373,8 @@ void translate_deinit()
     insn_buffer = NULL;
 }
 
+static uint32_t *translate_until;                /* translate_again: the end it had */
+
 void translate(uint32_t start_pc, uint32_t *start_insnp) {
     /* full: start again. (One translation stays within 1 KB of code.) */
     if (next_index >= MAX_TRANSLATIONS || insn_bufptr >= &insn_buffer[INSN_BUFFER_SIZE - GOT_SIZE - 200000] ||
@@ -400,13 +402,20 @@ void translate(uint32_t start_pc, uint32_t *start_insnp) {
             //printf("stopping translation - end of page\n");
             goto branch_conditional;
         }
-        if (RAM_FLAGS(insnp) & DONT_TRANSLATE) {
+        if (insnp == translate_until || (RAM_FLAGS(insnp) & DONT_TRANSLATE)) {
             //printf("stopping translation - at breakpoint %x (%x)\n", pc);
             goto branch_conditional;
         }
         if (bench_code_changed)
             bench_code_runs(phys_mem_addr(insnp));
         uint32_t insn = *insnp;
+        if (bench_insns_on) {                   /* nothing is in a register of ours between two instructions */
+            emit_dword(0x08EC8348);                                             // sub $8, %rsp (alignment)
+            emit_byte(0xBF); emit_dword(pc);                                    // mov $pc, %edi
+            emit_byte(0xBE); emit_dword(insn);                                  // mov $insn, %esi
+            emit_call_nosave((uintptr_t)bench_insn);
+            emit_dword(0x08C48348);                                             // add $8, %rsp
+        }
 
         /* Condition code */
         int cond = insn >> 28;
@@ -1153,6 +1162,25 @@ void flush_translations() {
     next_index = 0;
     insn_bufptr = insn_buffer;
     jtbl_bufptr = jtbl_buffer;
+}
+
+/* Everything once more, for what translate() puts in now. A translation ends where another begins, so where they end depends on
+ * what ran first, and with that the time things take (interrupts are taken, and code is fetched, by the block). To leave the time as it
+ * was they are made again in the same order, with the same ends. */
+void translate_again(void) {
+    const int n = next_index;
+    struct translation *old = malloc(n * sizeof *old + 1);
+    if (old)
+        memcpy(old, translation_table, n * sizeof *old);
+    flush_translations();
+    for (int i = 0; old && i < n; ++i) {
+        if (RAM_FLAGS(old[i].start_ptr) & DONT_TRANSLATE)
+            continue;
+        translate_until = old[i].end_ptr;
+        translate(old[i].start_va, old[i].start_ptr);
+    }
+    translate_until = NULL;
+    free(old);
 }
 
 void invalidate_translation(int index) {

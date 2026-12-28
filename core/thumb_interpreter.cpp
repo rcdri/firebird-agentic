@@ -113,6 +113,8 @@ void cpu_thumb_loop() {
                 continue; // Debugger changed PC
         }
 
+        if (bench_insns_on)
+            bench_insn(arm.reg[15], insn);
         if (cc_on)
             cc_run(arm.reg[15] & ~1, 2, (insn >> 12) == 0xC || (insn & 0xF600) == 0xB400 ? 1 + __builtin_popcount(insn & 0x1FF) : 1);
         else

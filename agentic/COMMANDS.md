@@ -78,7 +78,9 @@ With `--park 5000,4,/tmp/p` (`Emu(park=5)`) the emulator puts a complete copy of
 them, and prints `[park MS line N pid P]`: when, and how many commands it had had. That costs 3 % and changes nothing. To go back to one write a line `OUT EXTRA CMDS` into the
 pipe `/tmp/p.MS`: files for its output, for commands to run at once (traces; `at MS ...`) and for those that follow: the ones that were
 given from line N on, and `quit`. It does exactly what was done then, to the last bit of memory; this one stays where it is, and the copy can be asked again. In Python
-`e.back(2000, ['tp 1042c694 receive', ...])` does all that. Traces that are set there are not removed by the commands of that time. Files
+`e.back(2000, ['tp 1042c694 receive', ...])` does all that. After the first crash or restart it goes back by itself and keeps the last 100000
+instructions before it (`insns`, below): `e.way_in` is the end of them, `e.way_in_file` all, `explain(e.way_in, syms)` puts function names in,
+`Emu(park=5, insns=N)` changes how many (0: none) and `e.before_crash(MS, N, FILE)` does it for another crash. Traces that are set there are not removed by the commands of that time. Files
 that commands read (`msc out F`, `put F`) must still be there as they were: `Mtp` keeps its own for that, others can be given to `e.spend(F)`.
 
 ## Looking inside
@@ -91,6 +93,7 @@ that commands read (`msc out F`, `put F`) must still be there as they were: `Mtp
 | `tpq ADDR NAME`, `tpstat`, `tpclear`, `tpoff [ADDR]` | only count, and the longest time between two hits |
 | `watchw ADDR [WORDS]`, `unwatch` | print who writes there |
 | `who [0]` | how much of the processor each of TI-OS's tasks has had since the last `who` ("nobody": it waited; interrupts count for the task they stop); `who 0` prints it and ends the counting |
+| `insns N [FILE [quit]]` | keep the last N instructions (76 bytes each) until the first crash or restart; then the end of them is printed, with loops told once, and all go to FILE: address, code, the registers it changed, tasks and interrupts. `quit`: that is the end of the run. `insns now` writes them at once, `insns 0` stops. Runs slower meanwhile, but exactly as without |
 | `iotrace BASE MASK [N [PCBASE PCMASK]]` | the next N accesses to I/O registers |
 | `cache stat`, `cache 0\|1` | the check for missing cache maintenance (below), on by default |
 | `prof MS [FILE]` | program counter samples |

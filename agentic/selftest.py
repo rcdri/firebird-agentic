@@ -46,6 +46,10 @@ with Emu(log=os.path.join(d, 'cpu')) as e:                      # 900 blocks of 
         e.wait(500); said = ' '.join(e.mem(int(a, 16), 160).split(b'\0')[0].decode('latin1') for a in re.findall(r'\b1[0-3][0-9a-f]{6}\b', e.cmd('find cputest: done, 7')))
         if said: break
 ok('cputest: done, 7200 runs of 900 blocks, 0 differ' in said and 'hash 3293f2d8' in said and not e.notes, 'translated code computes what the interpreter does')
+with Emu(park=5, real=True, log=os.path.join(d, 'crash')) as e:     # crashtest.c: a write past an array's end, and 12000 instructions later the crash
+    e.wait(1000); e.put(os.path.join(here, 'crashtest.tns'), '/ndless/crashtest.tns'); e.wait(1500); was = e.cmd('key enter', 'wait 3000'); pick = lambda s: re.findall(r'\[CRASH 1 .*?\n.*?\n.*?\n', s, re.S)
+    ok('address 70000080' in e.notes[0] and 'r3=70000080' in e.way_in and '1999 times the same 6' in e.way_in and 'str\tr2,[r3 + 020]' in e.way_in, 'a crash: the instructions that led there, with the mistake')
+    at = float(re.search(r'CRASH 1 ([\d.]+)', was)[1]); r = e.back(e.now() - at + 1000, [f'at {int(at - 900)} insns 1000'])[1]; ok(pick(was) and pick(was) == pick(r), 'and writing them down changes nothing')
 with Emu(mhz=150) as e: e.wait(100); e.snap(d + '/slow.snap')
 with Emu(d + '/slow.snap', real=True) as e:                     # whatever the snapshot's clock was
     e.key('2'); e.cmd('cpu'); e.wait(1000); c = {k: int(v) for k, v in re.findall(r'(\w+) (\d+)', e.cmd('cpu').split('since last:')[1])}

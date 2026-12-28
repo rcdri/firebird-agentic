@@ -1,8 +1,15 @@
 #include <stdio.h>
+#include <string.h>
 
 #include "debug.h"
 #include "disasm.h"
 #include "emu.h"
+
+char *disasm_to;
+static void put_line(const char *buf) {
+    if (disasm_to) { strncpy(disasm_to, buf, 299); disasm_to[299] = 0; }
+    else gui_debug_printf("%s\n", buf);
+}
 
 static char *strcpy2(char *dest, const char *src) {
     while ((*dest = *src)) { dest++; src++; }
@@ -427,8 +434,7 @@ uint32_t disasm_arm_insn2(uint32_t pc, uint32_t *pc_ptr) {
         }
     }
     *out = '\0';
-    gui_debug_printf(buf);
-    gui_debug_printf("\n");
+    put_line(buf);
     return 4;
 }
 
@@ -539,13 +545,13 @@ invalid:
             if (!(insn & 0x1000)) target &= ~3;
             sprintf(out - 5, "%04x\t%s\t%08x", insn,
                     (insn & 0x1000) ? "bl" : "blx", target);
-            gui_debug_printf("%s\n", buf);
+            put_line(buf);
             return 4;
         }
         sprintf(out, "(add\tlr,pc,%08x)", target);
     } else {
         sprintf(out, "(bl\tlr + %03x)", (insn & 0x7FF) << 1);
     }
-    gui_debug_printf("%s\n", buf);
+    put_line(buf);
     return 2;
 }

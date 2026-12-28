@@ -56,6 +56,8 @@ void bench_exception(int type, uint32_t addr, uint32_t status);
 void bench_reset(const char *why);
 extern bool bench_headless;
 extern bool bench_traces_stay;
+extern bool bench_insns_on;                       /* "insns": the last instructions are kept, for the way into a crash */
+void bench_insn(uint32_t pc, uint32_t insn);      /* called in front of each of them then */
 bool bench_debugger(int reason, uint32_t addr);   /* true: handled, do not stop */
 bool bench_command(const char *line);             /* fbctl commands of the bench; true if known */
 

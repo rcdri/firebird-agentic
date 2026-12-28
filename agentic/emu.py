@@ -28,8 +28,9 @@ class Emu:
     Without it an instruction takes one cycle, which is too fast for everything but small loops.
     MHZ: another clock than the real 396.
     PARK: every so many seconds the emulator puts a copy of itself aside, the last KEEP of them, for back(). EMU_PARK=5
-    in the environment does that in every script."""
-    def __init__(self, snap='calc/ndless_inst.snap', mhz=None, args=(), log=None, cwd=_HERE, fbctl=None, real=False, park=0, keep=4):
+    in the environment does that in every script. After the first crash or restart it goes back by itself then and writes down
+    the last INSNS instructions that led there: e.way_in, the end of them, and e.way_in_file, all; see before_crash(). 0: do not."""
+    def __init__(self, snap='calc/ndless_inst.snap', mhz=None, args=(), log=None, cwd=_HERE, fbctl=None, real=False, park=0, keep=4, insns=100000):
         self.log = open(log, 'w') if log else None
         self.taken = []
         rec = os.environ.get('EMU_REC')                # every command, to run a session again without its script
@@ -37,6 +38,7 @@ class Emu:
         self.rec = open(rec, 'w') if rec else None
         self.tmp = f'/tmp/_emu{os.getpid()}_{id(self) & 0xffffff:06x}'
         self.parks = [] if park else None; self.sent = []   # [(ms, how many commands it had had)...]
+        self.insns, self.way_in, self.way_in_file = insns, None, None
         self.spent = []                                 # [(the same, a file that a command has read)...]
         args = (['--mhz', str(mhz)] if mhz else []) + (['--real'] if real else []) + (['--park', f'{int(park * 1000)},{keep},{self.tmp}_park'] if park else []) + list(args); self.keep = keep
         if snap and os.path.exists(snap): snap = os.path.abspath(snap)
@@ -56,7 +58,7 @@ class Emu:
         if self.parks is not None: self.sent += text.splitlines()
         try: self.p.stdin.write(text); self.p.stdin.flush()
         except BrokenPipeError: pass
-        res = []
+        res = []; crash = None
         while True:
             l = self.p.stdout.readline()
             if not l: raise Ended('emulator ended: ' + ''.join(res[-30:]))
@@ -69,9 +71,28 @@ class Emu:
                 break
             res.append(l)
             if l.startswith(NOTES): self.notes.append(l.strip())
+            if crash is None and (m := re.match(r'\[(?:CRASH \d+|RESET) ([\d.]+) ms', l)): crash = float(m[1]), len(self.notes) - 1
         if self.log: self.log.flush()
         self.out += res
+        if crash is not None and self.parks and self.insns and self.way_in is None:
+            self.way_in = ''                            # (only once, and not for what the next lines do)
+            self.before_crash(crash[0], self.insns)
+            if self.way_in: self.notes[crash[1]] += f' [the instructions that led there: {self.way_in_file}]'
         return ''.join(res)
+    def before_crash(self, at, n=100000, file=None):
+        """The last N instructions before the first crash or restart after AT (the calculator's clock in ms, as crash notes have it): it all happens
+        once more in a copy from before (PARK). In FILE, or next to the log, or in /tmp: every one with the registers it changed, and
+        tasks and interrupts. Returns the last 30. explain() puts a program's function names in."""
+        file = os.path.abspath(file or (self.log.name + '.insns' if self.log else f'/tmp/emu_insns_{os.getpid()}.txt'))
+        start = int(at - max(20, n / 20000))            # a real calculator does more than 20000 in a ms, unless it waits
+        now = self.now(); first = [p[0] for p in self.parks if p[0] < at]
+        if not first: return ''
+        start = max(start, first[0])
+        _, r = self.back(now - start - 0.01, [f'at {start} insns {n} {file} quit'])
+        m = re.search(r'\[insns: .*?\n(.*?)\[insns end\]', r, re.S)
+        if m: self.way_in, self.way_in_file = m[1], file
+        if m and self.log: self.log.write(m[0] + '\n')
+        return m[1] if m else ''
     def back(self, ms, extra=(), more=0, limit=300):
         """The last MS ms once more (from a little earlier: the latest copy put aside before), exactly as they were, in another process: this one
         stays where it is. With the commands EXTRA first, which must not take time: traces, or "at MS COMMAND" for a later moment. Then
