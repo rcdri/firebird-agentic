@@ -44,6 +44,7 @@ Coordinates 0..2327 and 0..1690, y grows towards the top edge.
 |---|---|
 | `plug audio` | USB-C EarPods behind a passive adapter: a USB Audio Class 2 device that answers when a program takes the host role and switches its 5 V on |
 | `device NAME [SEED]` | what `plug audio` plugs in from now on. `earpods` (as at the start; `earpods 1`: they do not answer GET_INTERFACE), `dongle` a USB-C headphone adapter (UAC 2, with a microphone), `hidac` a high-speed converter, `headset`, `fixed`, `range`, `mono` older ones (UAC 1), `stick`, `keyboard`, `hub`, `phone` without sound, `mute` one that never answers, `endless` one with 65535 bytes of configuration, `odd SEED` one of them damaged: its descriptors, and how it answers |
+| `hub PORT [full]`, `hub out`, `hub in`, `hub 0` | what `plug audio` plugs in is a four-port USB hub with the device at PORT and a keyboard at another; `full`: a full-speed hub. Through a high-speed one, full-speed devices need split transactions, and get siTDs. `out`, `in`: the device is pulled out of the hub and put back. `0`: no hub |
 | `plug none` | it comes out |
 | `portoff` | back to Firebird's own port model (needed for `put`, `ls`, `msc` and `cable` after `plug`). While a program still is the host there, or its 5 V have not gone, a computer finds nothing: that takes until the program lets go |
 | `audio stat` | packets, gaps, ms lost, starts, stops, rate |

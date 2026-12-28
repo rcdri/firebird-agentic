@@ -170,6 +170,7 @@ void bench_gpio_changed(void)
     }
 }
 
+static unsigned bus_speed(void);
 static uint32_t csr(void)
 {
     uint32_t v = (1u << 21) | (H.csr_low & 0x3F) | 0x20;      /* ID: B device (passive adapter) */
@@ -191,7 +192,7 @@ static uint32_t csr(void)
     if (a) v |= 1u << 19;
     if (end) v |= 1u << 16;
     if (!H.host) v |= 1u << 20;                               /* device role */
-    if (H.host && H.attached) v |= bench_device_speed() << 22;     /* 0: full speed */
+    if (H.host && H.attached) v |= bus_speed() << 22;     /* 0: full speed */
     return v;
 }
 
@@ -373,6 +374,87 @@ static void audio_packet(const std::vector<uint8_t> &d)
     audio_goes_on();
 }
 
+/* ---------------------------------------------------------------- a hub
+ * "hub PORT [full]": from now on what is plugged in is a hub with four ports, as the one of WCH (1a86:8098) in the log of a real CX II-T, with
+ * the device at PORT and a keyboard at another; "full": a hub that is only full speed. A high-speed hub's full-speed devices are reached
+ * through its translator, and only so: the transfers must name the hub and the port, and sound has to come as siTDs. "hub out", "hub in":
+ * the device is pulled out of the hub, and put back. "hub 0": no hub. */
+static struct {
+    uint32_t port, full, in;
+    uint32_t addr, config;
+    int next_addr;
+    struct { uint32_t status, change; double reset_at; } p[5];
+    double power_at;
+} B;
+static bool hub_there(void) { return B.port != 0; }
+static unsigned bus_speed(void) { return hub_there() ? (B.full ? 0 : 2) : bench_device_speed(); }
+static uint32_t hub_speed_bits(unsigned port) { unsigned sp = port == B.port ? bench_device_speed() : 1; return sp == 1 ? 0x200 : sp == 2 && !B.full ? 0x400 : 0; }
+static bool hub_has(unsigned port) { return port == B.port ? B.in != 0 : port == (B.port == 2 ? 3u : 2u); }
+static void device_reset(void)
+{
+    A.addr = 0; A.config = 0; A.next_addr = -1;
+    memset(A.alt, 0, sizeof A.alt);
+    bench_device_plugged();
+}
+static void hub_reset(void)
+{
+    B.addr = B.config = 0; B.next_addr = -1; B.power_at = 0;
+    memset(B.p, 0, sizeof B.p);
+}
+static void hub_tick(double t)
+{
+    if (!hub_there() || !H.attached) return;
+    for (unsigned n = 1; n <= 4; ++n) {
+        bool there = hub_has(n) && (B.p[n].status & 0x100) && t - B.power_at > 60;
+        if (there != (bool)(B.p[n].status & 1)) {
+            B.p[n].status = (B.p[n].status & 0x100) | (there ? 1 | hub_speed_bits(n) : 0);
+            B.p[n].change |= 1;
+            if (n == B.port && !there) A.addr = 0xFF;                 /* nobody answers any more */
+        }
+        if ((B.p[n].status & 0x10) && t >= B.p[n].reset_at) {
+            B.p[n].status = (B.p[n].status & ~0x10u) | 2;
+            B.p[n].change |= 0x10;
+            if (n == B.port) device_reset();
+        }
+    }
+}
+static bool hub_control(const uint8_t *s, std::vector<uint8_t> &in)
+{
+    unsigned type = s[0], req = s[1], value = s[2] | s[3] << 8, index = s[4] | s[5] << 8;
+    if (type == 0x80 && req == 6) {
+        if (value >> 8 == 1) { in = {18, 1, 0, 2, 9, 0, (uint8_t)(B.full ? 0 : 1), 64, 0x86, 0x1A, 0x98, 0x80, 0, 1, 0, 1, 0, 1}; return true; }
+        if (value == 0x200) { in = {9, 2, 25, 0, 1, 1, 0, 0xE0, 50, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 1, 0, 12}; return true; }
+        if (value == 0x300) { in = {4, 3, 9, 4}; return true; }
+        if (value == 0x301) { in = {2, 3}; for (const char *p = "USB Hub"; *p; ++p) { in.push_back((uint8_t)*p); in.push_back(0); } in[0] = (uint8_t)in.size(); return true; }
+        return false;
+    }
+    if (type == 0x00 && req == 5) { B.next_addr = (int)value; return true; }
+    if (type == 0x00 && req == 9) { B.config = value; return true; }
+    if (type == 0xA0 && req == 6 && value == 0x2900) { in = {9, 0x29, 4, 0, 0, 50, 100, 0, 0xFF}; return true; }
+    if (type == 0xA0 && req == 0 && !index) { in = {0, 0, 0, 0}; return true; }
+    if (!B.config) return false;
+    if (type == 0x23 && req == 8) return !B.full;                    /* CLEAR_TT_BUFFER */
+    if (index < 1 || index > 4) return false;
+    auto &q = B.p[index];
+    if (type == 0xA3 && req == 0) { in = {(uint8_t)q.status, (uint8_t)(q.status >> 8), (uint8_t)q.change, (uint8_t)(q.change >> 8)}; return true; }
+    if (type == 0x23 && req == 3) {
+        if (value == 8) { if (!B.power_at) B.power_at = now_ms(); q.status |= 0x100; return true; }
+        if (value == 4) { if (q.status & 1) { q.status = (q.status & ~2u) | 0x10; q.reset_at = now_ms() + 11; if (index == B.port) A.addr = 0xFF; } return true; }
+        return false;
+    }
+    if (type == 0x23 && req == 1) {
+        if (value >= 16 && value <= 20) q.change &= ~(1u << (value - 16));
+        else if (value == 1) { q.status &= ~2u; if (index == B.port) A.addr = 0xFF; }
+        return true;
+    }
+    return false;
+}
+/* ROUTE: a queue head's info2 or a siTD's word with hub and port moved to the same place: is this how the device is reached? */
+static bool right_way(unsigned hub, unsigned port)
+{
+    if (!hub_there() || B.full || bench_device_speed() == 2) return !hub;
+    return hub == B.addr && port == B.port;
+}
 /* ----------------------------------------------------------- EHCI engine */
 static uint32_t *pm(uint32_t a, size_t n = 4) { return (uint32_t *)phys_mem_ptr(a & ~3u, n); }
 
@@ -388,7 +470,34 @@ static void run_periodic(void)
     bench_dma(H.periodic + (((H.uframe >> 3) & 1023) << 2), 4, false);
     uint32_t link = list ? *list : 1;
     for (int guard = 0; !(link & 1) && guard < 32; ++guard) {
-        if ((link >> 1 & 3) != 0) break;                      /* only iTDs here */
+        if ((link >> 1 & 3) == 2) {                           /* a siTD: OUT, through a hub's translator */
+            uint32_t *si = pm(link & ~31u, 28);
+            if (!si) { H.sts |= 0x10; say("periodic list points outside memory: %08x", link); break; }
+            bench_dma(link & ~31u, 28, false);
+            uint32_t next = si[0];
+            if (si[3] & 0x80) {
+                unsigned addr = si[1] & 0x7F, ep = si[1] >> 8 & 15, len = si[3] >> 16 & 0x3FF, parts = len ? (len + 187) / 188 : 1;
+                bool ok = !(si[1] & 0x80000000u) && right_way(si[1] >> 16 & 0x7F, si[1] >> 24 & 0x7F) && hub_there() && !B.full && bench_device_speed() == 0
+                    && (si[2] & 0xFF) == (1u << parts) - 1 && (si[5] & 7) == parts && (si[5] >> 3 & 3) == (parts > 1 ? 1u : 0u) && si[6] == 1;
+                std::vector<uint8_t> d(len);
+                uint32_t a = si[4];
+                bench_dma(a, std::min(len, 0x1000u - (a & 0xFFF)), false);
+                for (unsigned k = 0; ok && k < len; ++k) {
+                    uint32_t at = (a & 0xFFF) + k < 0x1000 ? a + k : (si[5] & ~0xFFFu) + ((a & 0xFFF) + k - 0x1000);
+                    uint8_t *q = (uint8_t *)phys_mem_ptr(at, 1);
+                    if (!q) ok = false; else d[k] = *q;
+                }
+                if (!ok) { ++A.rejected; if (A.rejected < 8) say("split transaction refused: %08x %08x %08x %08x %08x %08x", si[1], si[2], si[3], si[4], si[5], si[6]); }
+                else if (addr == A.addr && (ep == 2 || bench_device_odd())) audio_packet(d);     /* nobody there: the controller does not hear of it */
+                bench_dma((link & ~31u) + 12, 12, true);
+                si[3] = ok ? 0 : (si[3] & ~0x80u) | 0x40;
+                si[4] += len;
+                si[5] &= ~0x1Fu;
+            }
+            link = next;
+            continue;
+        }
+        if ((link >> 1 & 3) != 0) break;
         uint32_t *it = pm(link & ~31u, 64);
         if (!it) { H.sts |= 0x10; say("periodic list points outside memory: %08x", link); break; }
         bench_dma(link & ~31u, 64, false);
@@ -412,7 +521,7 @@ static void run_periodic(void)
                 if (!p) { ok = false; break; }
                 d[k] = *p;
             }
-            if (ok && !dir_in && addr == A.addr && (ep == 2 || bench_device_odd()) && len <= maxpkt) audio_packet(d);
+            if (ok && !dir_in && addr == A.addr && right_way(0, 0) && (ep == 2 || bench_device_odd()) && len <= maxpkt) audio_packet(d);
             else { ++A.rejected; if (A.rejected < 8) say("iso transaction refused: addr %u ep %u len %u max %u", addr, ep, len, maxpkt); }
             bench_dma((link & ~31u) + 4 + 4 * u, 4, true);
             it[1 + u] = t & ~0xF0000000u;
@@ -423,6 +532,13 @@ static void run_periodic(void)
 
 /* the current control transfer */
 static struct { std::vector<uint8_t> in, out; uint8_t setup[8]; size_t at; bool stall, have; } X;
+static bool at_hub;                                           /* this transfer is the hub's own */
+static bool any_control(const uint8_t *s, std::vector<uint8_t> &in, const std::vector<uint8_t> &out)
+{
+    if (!at_hub) return dev_control(s, in, out);
+    dev_babbles = dev_silent = false;
+    return hub_control(s, in);
+}
 
 static bool qtd_data(uint32_t *q, unsigned len, bool in, std::vector<uint8_t> &d)
 {
@@ -465,7 +581,8 @@ static void run_async(void)
     if (!q) return;
     unsigned pid = q[2] >> 8 & 3, len = q[2] >> 16 & 0x7FFF;
     uint32_t tok = q[2] & ~0x80u;
-    if (addr != A.addr) { tok |= 0x40 | 0x08; }               /* nobody answers: transaction error */
+    at_hub = hub_there() && addr == B.addr;
+    if (!at_hub && (addr != A.addr || !right_way(qh[2] >> 16 & 0x7F, qh[2] >> 23 & 0x7F))) { tok |= 0x40 | 0x08; }    /* nobody answers: transaction error */
     else if (dev_silent && pid != 2) return;                  /* it says "not yet", for ever */
     else if (pid == 2) {
         X.in.clear(); X.out.clear(); X.at = 0; X.stall = false; X.have = false;
@@ -473,7 +590,7 @@ static void run_async(void)
         if (len == 8 && qtd_data(q, 8, false, s)) {
             memcpy(X.setup, s.data(), 8);
             if ((X.setup[0] & 0x80) || !(X.setup[6] | X.setup[7])) {
-                X.stall = !dev_control(X.setup, X.in, X.out);
+                X.stall = !any_control(X.setup, X.in, X.out);
                 X.have = true;
                 size_t want = X.setup[6] | X.setup[7] << 8;
                 if (X.in.size() > want) X.in.resize(want);
@@ -489,11 +606,12 @@ static void run_async(void)
         if (dev_babbles && len) tok |= 0x40 | 0x10;
         X.at += n;
         tok = (tok & ~(0x7FFFu << 16)) | (uint32_t)(len - n) << 16;
-        if (!len && A.next_addr >= 0) { A.addr = (uint8_t)A.next_addr; A.next_addr = -1; }   /* its status stage */
+        if (!len && !at_hub && A.next_addr >= 0) { A.addr = (uint8_t)A.next_addr; A.next_addr = -1; }   /* its status stage */
+        if (!len && at_hub && B.next_addr >= 0) { B.addr = (uint32_t)B.next_addr; B.next_addr = -1; }
     } else {
         if (len) {
             qtd_data(q, len, false, X.out);
-            if (!X.have) { X.stall = !dev_control(X.setup, X.in, X.out); X.have = true; }
+            if (!X.have) { X.stall = !any_control(X.setup, X.in, X.out); X.have = true; }
             if (X.stall) tok |= 0x40;
         }
         tok &= ~(0x7FFFu << 16);
@@ -528,15 +646,15 @@ static void uframe(void)
     if (H.hnp_at && !H.host && plug == PLUG_AUDIO && H.vbus && !H.dead && t - H.hnp_at > 104 && t - H.vbus_on_at > 104) {
         H.host = true;
         H.attached = true;
-        A.addr = 0; A.config = 0; A.next_addr = -1;
-        memset(A.alt, 0, sizeof A.alt);
-        bench_device_plugged();
+        device_reset();
+        if (hub_there()) { hub_reset(); A.addr = 0xFF; }
         dev_babbles = dev_silent = false;
         H.portsc = 0x803;
         H.sts |= 4;
         usb_cx2.otgisr |= 1u << 8;
         say("host role, device attached");
     }
+    hub_tick(t);
     if (H.cmd & 1) {
         H.sts &= ~(1u << 12);
         ++H.uframe;
@@ -611,6 +729,7 @@ bool bench_usb_write(uint32_t off, uint32_t v)
             H.portsc |= 0x100;
             H.portsc &= ~4u;
             A.addr = 0; A.config = 0; A.next_addr = -1;
+            if (hub_there()) { hub_reset(); A.addr = 0xFF; }
         } else if (!(v & 0x100) && (old & 0x100)) {
             H.portsc &= ~0x100u;
             if (H.attached) H.portsc |= 4 | 8 | 2;            /* enabled, as logged on the real one (80f) */
@@ -881,6 +1000,10 @@ void bench_save(const char *snap)
     fwrite(&h, sizeof h, 1, f);
     fwrite(a, sizeof a, 1, f);
     fwrite(A.alt, sizeof A.alt, 1, f);
+    auto b = B;
+    b.power_at -= t;
+    for (auto &q : b.p) q.reset_at -= t;
+    fwrite(&b, sizeof b, 1, f);
     fclose(f);
 }
 void bench_load(const char *snap)
@@ -902,6 +1025,9 @@ void bench_load(const char *snap)
         A.frame_no = a[4]; A.last_audio = a[5]; A.streaming = a[6] != 0;
         A.starts = A.streaming;
         bench_port = true;
+        memset(&B, 0, sizeof B);                              /* older ones end before it */
+        if (fread(&B, sizeof B, 1, f) != 1) memset(&B, 0, sizeof B);
+        else { B.power_at += t; for (auto &q : B.p) q.reset_at += t; }
     }
     fclose(f);
 }
@@ -1371,6 +1497,12 @@ bool bench_command(const char *line)
         if (!bench_device_choose(a, (uint32_t)strtoul(b, nullptr, 10))) { printf("[device: %s]\n", bench_device_names()); return true; }
         A.wordless = b[0] == '1';
         if (!strcmp(a, "earpods")) A.rate = 44100;
+        return true;
+    }
+    if (cmd == "hub") {                      /* hub PORT [full] | out | in | 0 */
+        if (!strcmp(a, "out")) B.in = 0;
+        else if (!strcmp(a, "in")) B.in = 1;
+        else { B.port = (uint32_t)atoi(a) <= 4 ? (uint32_t)atoi(a) : 0; B.full = !strcmp(b, "full"); B.in = 1; hub_reset(); }
         return true;
     }
     if (cmd == "portoff") {
