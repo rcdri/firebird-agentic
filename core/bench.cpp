@@ -1439,8 +1439,8 @@ bool bench_command(const char *line)
         sscanf(line, "%*s %*s %*s %*s %x", &mem);
         if (tps.count(at) && tps[at].stay && !bench_traces_stay) return true;
         tps[at] = Tp{n >= 3 ? b : a, cmd == "tpq", 0, 0, 0, !strcmp(d, "bt") ? -24 : d[0] ? atoi(d) : 0, mem, bench_traces_stay};
+        RAM_FLAGS(p) |= RF_EXEC_BREAKPOINT;      /* before the code is translated anew: that stops there */
         translate_again();
-        RAM_FLAGS(p) |= RF_EXEC_BREAKPOINT;
         return true;
     }
     if (cmd == "tpoff") {
