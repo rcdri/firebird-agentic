@@ -1,0 +1,6 @@
+# TI's software and Ndless: everybody uses their own copies
+calc/
+*.snap
+ndless_*.tns
+persistent_*.tns
+__pycache__/

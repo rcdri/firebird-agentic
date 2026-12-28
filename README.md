@@ -6,6 +6,9 @@ Firebird Emu
 This project is currently the community TI-Nspire emulator, originally created by Goplat.  
 It supports the emulation of Nspire Touchpad (CAS), CX (CAS) and CX II (-T/CAS) calcs on Android, iOS, Linux, macOS and Windows.
 
+**This fork** can also be driven by programs: a command line front end and a Python module for testing Ndless software, with the speed
+of a real CX II-T, USB devices on its port and crash reports. See [agentic/](agentic/README.md).
+
 Download:
 ---------
 
